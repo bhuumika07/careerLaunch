@@ -3,7 +3,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest } from "next/server";
 import { requireRole, handleAuthError } from "@/lib/auth/authorization";
 import { opportunityQueryService } from "@/lib/services/opportunities/opportunityQueryService";
-import { loadStudentResume, extractTextFromResumePayload } from "@/lib/services/ai/resumeTextExtractor";
+import { loadStudentResumeText } from "@/lib/services/ai/resumeTextExtractor";
 import { analyzeResumeAts } from "@/lib/services/ai/resumeAtsAnalyzer";
 import { getFixedJobRequirements } from "@/lib/services/ai/skillGapAnalyzer";
 import { personalizedJsonResponse } from "@/lib/api/response";
@@ -13,6 +13,8 @@ export async function GET(req: NextRequest) {
     const { user } = await requireRole(["student"], req);
     const { searchParams } = new URL(req.url);
     const opportunityId = searchParams.get("opportunityId")?.trim();
+    const mode = searchParams.get("mode")?.trim() === "fast" ? "fast" : "full";
+    const forceRefresh = searchParams.get("refresh") === "1";
 
     if (!opportunityId) {
       return personalizedJsonResponse(
@@ -21,9 +23,9 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const [opp, resume] = await Promise.all([
+    const [opp, loadedResume] = await Promise.all([
       opportunityQueryService.getOpportunityById(opportunityId),
-      loadStudentResume(user.id),
+      loadStudentResumeText(user.id).catch(() => null),
     ]);
 
     if (!opp) {
@@ -33,7 +35,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    if (!resume) {
+    if (!loadedResume) {
       return personalizedJsonResponse({
         success: true,
         hasResume: false,
@@ -41,7 +43,7 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    const extracted = await extractTextFromResumePayload(resume);
+    const { resumeMeta: resume, extracted } = loadedResume;
     if (extracted.wordCount < 15) {
       return personalizedJsonResponse(
         {
@@ -87,9 +89,14 @@ export async function GET(req: NextRequest) {
         location: opp.location,
         workMode: opp.workMode,
         skills: fallbackRequired,
+        requiredSkills: Array.isArray(opp.enrichment?.requiredSkills)
+          ? opp.enrichment.requiredSkills
+          : [],
+        preferredSkills: fallbackPreferred,
       },
       null,
-      cleanDesc
+      cleanDesc,
+      { fastOnly: mode === "fast" }
     );
 
     const requiredSkills =
@@ -111,6 +118,8 @@ export async function GET(req: NextRequest) {
       resumeText: extracted.text,
       wordCount: extracted.wordCount,
       extractor: extracted.extractor,
+      mode,
+      forceRefresh,
     });
 
     return personalizedJsonResponse({

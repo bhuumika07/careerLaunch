@@ -9,11 +9,10 @@ import { prisma } from "./prisma";
 import { readDb } from "./db";
 import {
   SESSION_COOKIE_NAME,
-  getSessionFromDb,
+  resolveAuthContext,
   type Role,
   type User,
   type Session,
-  type UserStatus,
 } from "./session";
 
 export class AuthError extends Error {
@@ -75,70 +74,25 @@ export async function requireAuth(req?: Request | NextRequest): Promise<AuthCont
     throw new AuthError("Authentication required. Please sign in.", 401, "UNAUTHENTICATED");
   }
 
-  let session: Session | null = null;
+  let auth: { session: Session; user: User } | null = null;
   try {
-    session = await getSessionFromDb(sessionId);
+    auth = await resolveAuthContext(sessionId);
   } catch (err: unknown) {
-    console.warn("[auth-guard] Session lookup error, trying fallback:", err);
+    console.warn("[auth-guard] Session lookup error:", err);
   }
 
-  if (!session) {
+  if (!auth) {
     throw new AuthError("Session invalid or expired. Please sign in again.", 401, "SESSION_EXPIRED");
   }
 
-  let userRecord = null;
-  try {
-    userRecord = await prisma.user.findUnique({
-      where: { id: session.userId },
-    });
-  } catch (err: unknown) {
-    console.warn("[auth-guard] Prisma user lookup failed, falling back to local file store:", err);
+  if (auth.user.status === "deactivated") {
+    throw new AuthError("This account has been deactivated.", 403, "ACCOUNT_DEACTIVATED");
+  }
+  if (auth.user.status === "suspended") {
+    throw new AuthError("This account has been suspended by an administrator.", 403, "ACCOUNT_SUSPENDED");
   }
 
-  let user: User | null = null;
-  if (userRecord) {
-    if (userRecord.status === "deactivated") {
-      throw new AuthError("This account has been deactivated.", 403, "ACCOUNT_DEACTIVATED");
-    }
-    if (userRecord.status === "suspended") {
-      throw new AuthError("This account has been suspended by an administrator.", 403, "ACCOUNT_SUSPENDED");
-    }
-    user = {
-      id: userRecord.id,
-      name: userRecord.name || "",
-      email: userRecord.email,
-      passwordHash: userRecord.passwordHash || undefined,
-      role: userRecord.role as Role,
-      status: (userRecord.status as UserStatus) || "active",
-      emailVerified: Boolean(userRecord.emailVerified),
-      avatarUrl: userRecord.avatarUrl || undefined,
-      onboardingCompleted: Boolean(userRecord.onboardingCompleted),
-      createdAt: userRecord.createdAt.toISOString(),
-      updatedAt: userRecord.updatedAt.toISOString(),
-    };
-  } else {
-    try {
-      const db = readDb();
-      const fileUser = (db.users || []).find((u) => u.id === session!.userId);
-      if (fileUser) {
-        if (fileUser.status === "deactivated") {
-          throw new AuthError("This account has been deactivated.", 403, "ACCOUNT_DEACTIVATED");
-        }
-        if (fileUser.status === "suspended") {
-          throw new AuthError("This account has been suspended by an administrator.", 403, "ACCOUNT_SUSPENDED");
-        }
-        user = fileUser;
-      }
-    } catch (fileErr) {
-      console.warn("[auth-guard] Local file user lookup failed:", fileErr);
-    }
-  }
-
-  if (!user) {
-    throw new AuthError("User account not found.", 401, "USER_NOT_FOUND");
-  }
-
-  return { user, session };
+  return auth;
 }
 
 /**

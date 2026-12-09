@@ -8,6 +8,8 @@ import {
   StudentSkillInputSchema,
 } from "@/lib/services/student/extendedProfileService";
 import { personalizedJsonResponse } from "@/lib/api/response";
+import { invalidateStudentDataCaches } from "@/lib/cache/serverCache";
+import { invalidateRecommendedCache } from "@/lib/services/matching/matchingService";
 
 /**
  * GET /api/student/skills
@@ -48,10 +50,60 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const explicitCategory: "technical" | "non-technical" | undefined =
+      body?.category === "non-technical"
+        ? "non-technical"
+        : body?.category === "technical"
+        ? "technical"
+        : undefined;
+
     const savedSkill = await extendedProfileService.addOrUpdateStudentSkill(
       user.id,
-      validation.data
+      validation.data,
+      explicitCategory ? { category: explicitCategory } : undefined
     );
+
+    const targetCategory: "technical" | "non-technical" =
+      explicitCategory ?? (savedSkill.category === "soft_skills" ? "non-technical" : "technical");
+
+    // Fallback metadata update only if category wasn't supplied explicitly and resolved to non-technical
+    if (!explicitCategory && targetCategory === "non-technical") {
+      try {
+        const { prisma } = await import("@/lib/prisma");
+        const dbProfile = await (prisma.studentProfile as any)
+          .findUnique({
+            where: { userId: user.id },
+            select: { id: true, fieldMetadata: true },
+          })
+          .catch(() => null);
+
+        if (dbProfile) {
+          const existingMeta =
+            dbProfile.fieldMetadata && typeof dbProfile.fieldMetadata === "object"
+              ? { ...(dbProfile.fieldMetadata as Record<string, any>) }
+              : {};
+          const existingCategories =
+            existingMeta.skillCategories && typeof existingMeta.skillCategories === "object"
+              ? { ...(existingMeta.skillCategories as Record<string, string>) }
+              : {};
+
+          const savedKey = savedSkill.name.trim().toLowerCase();
+          const inputKey = validation.data.name.trim().toLowerCase();
+          if (savedKey) existingCategories[savedKey] = targetCategory;
+          if (inputKey) existingCategories[inputKey] = targetCategory;
+          existingMeta.skillCategories = existingCategories;
+
+          await (prisma.studentProfile as any)
+            .update({
+              where: { id: dbProfile.id },
+              data: { fieldMetadata: existingMeta },
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // Non-fatal metadata sync
+      }
+    }
 
     // Keep legacy studentProfiles.skills in sync so My Profile displays newly added skills immediately
     try {
@@ -60,10 +112,12 @@ export async function POST(req: NextRequest) {
       const idx = (db.studentProfiles || []).findIndex((p) => p.userId === user.id);
       if (idx >= 0) {
         const currentSkills = db.studentProfiles[idx].skills || [];
-        const targetCategory = body?.category === "non-technical" ? "non-technical" : "technical";
-        const existingIdx = currentSkills.findIndex(
-          (s) => s.name.trim().toLowerCase() === savedSkill.name.trim().toLowerCase()
-        );
+        const savedKey = savedSkill.name.trim().toLowerCase();
+        const inputKey = validation.data.name.trim().toLowerCase();
+        const existingIdx = currentSkills.findIndex((s) => {
+          const k = s.name.trim().toLowerCase();
+          return k === savedKey || k === inputKey;
+        });
         if (existingIdx >= 0) {
           currentSkills[existingIdx].category = targetCategory;
         } else {
@@ -83,9 +137,15 @@ export async function POST(req: NextRequest) {
       // Non-fatal sync
     }
 
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
+
     return personalizedJsonResponse({
       success: true,
-      skill: savedSkill,
+      skill: {
+        ...savedSkill,
+        category: targetCategory,
+      },
     });
   } catch (error) {
     return handleAuthError(error);
@@ -123,7 +183,64 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
+    const existingSkills = await extendedProfileService.getStudentSkills(user.id).catch(() => []);
+    const targetLower = idOrName.trim().toLowerCase();
+    const matched = existingSkills.find(
+      (s) =>
+        s.id === idOrName ||
+        s.skillId === idOrName ||
+        s.name.trim().toLowerCase() === targetLower
+    );
+    const matchedNameLower = matched?.name?.trim().toLowerCase() || targetLower;
+
     await extendedProfileService.removeStudentSkill(user.id, idOrName);
+
+    // Keep legacy studentProfiles.skills and fieldMetadata.skillCategories in sync on deletion
+    try {
+      const { prisma } = await import("@/lib/prisma");
+      const dbProfile = await (prisma.studentProfile as any)
+        .findUnique({
+          where: { userId: user.id },
+          select: { id: true, fieldMetadata: true },
+        })
+        .catch(() => null);
+      if (dbProfile?.fieldMetadata?.skillCategories) {
+        const nextMeta = { ...(dbProfile.fieldMetadata as Record<string, any>) };
+        const nextCats = { ...(nextMeta.skillCategories as Record<string, string>) };
+        delete nextCats[targetLower];
+        delete nextCats[matchedNameLower];
+        nextMeta.skillCategories = nextCats;
+        await (prisma.studentProfile as any)
+          .update({
+            where: { id: dbProfile.id },
+            data: { fieldMetadata: nextMeta },
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // Non-fatal metadata cleanup
+    }
+
+    try {
+      const { readDb, writeDb } = await import("@/lib/db");
+      const db = readDb();
+      const idx = (db.studentProfiles || []).findIndex((p) => p.userId === user.id);
+      if (idx >= 0 && Array.isArray(db.studentProfiles[idx].skills)) {
+        db.studentProfiles[idx].skills = db.studentProfiles[idx].skills.filter(
+          (s) =>
+            s.id !== idOrName &&
+            s.name.trim().toLowerCase() !== targetLower &&
+            s.name.trim().toLowerCase() !== matchedNameLower
+        );
+        db.studentProfiles[idx].updatedAt = new Date().toISOString();
+        writeDb(db);
+      }
+    } catch {
+      // Non-fatal legacy sync
+    }
+
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
 
     return personalizedJsonResponse({
       success: true,

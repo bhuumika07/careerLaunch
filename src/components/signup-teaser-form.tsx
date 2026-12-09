@@ -1,7 +1,6 @@
 "use client";
 
 import * as React from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -113,19 +112,6 @@ export function SignupTeaserForm({ className }: SignupTeaserFormProps) {
             Register Now
           </PillButton>
         </div>
-
-        {/* Legal micro-copy */}
-        <p className="text-center text-xs text-muted-foreground mt-3">
-          By signing up, you agree to our{" "}
-          <Link href="/terms" className="underline text-link hover:text-foreground">
-            Terms
-          </Link>{" "}
-          and{" "}
-          <Link href="/privacy" className="underline text-link hover:text-foreground">
-            Privacy Policy
-          </Link>
-          .
-        </p>
       </form>
     </div>
   );

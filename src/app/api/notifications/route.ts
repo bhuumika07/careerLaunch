@@ -1,7 +1,7 @@
 // src/app/api/notifications/route.ts
 export const dynamic = "force-dynamic";
 
-import type { NextRequest } from "next/server";
+import { after, type NextRequest } from "next/server";
 import { readDb, writeDb, type NotificationRecord } from "@/lib/db";
 import { requireAuth, handleAuthError } from "@/lib/auth/authorization";
 import { personalizedJsonResponse } from "@/lib/api/response";
@@ -12,8 +12,14 @@ export async function GET(req: NextRequest) {
     const { user } = await requireAuth(req);
     const userId = user.id;
 
-    // Automatically check for expired saved opportunities and generate alert notifications
-    await checkAndNotifyExpiredOpportunities(userId).catch(() => {});
+    // Check expired saved opportunities asynchronously so Topbar notifications respond immediately
+    try {
+      after(() => {
+        checkAndNotifyExpiredOpportunities(userId).catch(() => {});
+      });
+    } catch {
+      // Ignore outside Next.js request scope (e.g., direct handler invocation in tests)
+    }
 
     const db = readDb();
 

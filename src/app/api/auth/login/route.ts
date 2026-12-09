@@ -1,11 +1,14 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { prisma, withPrismaRetry } from "@/lib/prisma";
 import { readDb } from "@/lib/db";
 import { comparePassword } from "@/lib/auth-utils";
-import { createSession, type Role } from "@/lib/session";
+import { createSession, applySessionCookies, type Role } from "@/lib/session";
 import { checkRateLimit, recordFailedAttempt, resetRateLimit } from "@/lib/rate-limit";
 import { isEmailServiceConfigured } from "@/lib/email/mailer";
+import { loadUnifiedStudentAiBundle } from "@/lib/services/ai/studentAiContextLoader";
+import { opportunityQueryService } from "@/lib/services/opportunities/opportunityQueryService";
+import { matchingService } from "@/lib/services/matching/matchingService";
 
 const loginSchema = z.object({
   email: z.string().email("Invalid email address"),
@@ -15,7 +18,7 @@ const loginSchema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
     const result = loginSchema.safeParse(body);
 
     if (!result.success) {
@@ -25,7 +28,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { email, password } = result.data;
+    const { email, password, rememberMe } = result.data;
     const normalizedEmail = email.toLowerCase().trim();
 
     // 1. Rate limiting check
@@ -33,33 +36,42 @@ export async function POST(req: NextRequest) {
     const rateCheck = checkRateLimit(rateLimitKey);
 
     if (!rateCheck.allowed) {
+      const retrySeconds = rateCheck.retryAfterSeconds ?? 900;
       return NextResponse.json(
         {
           success: false,
-          error: `Too many failed login attempts. Please try again in ${rateCheck.retryAfterSeconds} seconds.`,
+          error: `Too many failed login attempts. Please try again in ${retrySeconds} seconds.`,
           code: "RATE_LIMITED",
-          retryAfter: rateCheck.retryAfterSeconds,
+          retryAfter: retrySeconds,
         },
         {
           status: 429,
           headers: {
-            "Retry-After": String(rateCheck.retryAfterSeconds ?? 900),
+            "Retry-After": String(retrySeconds),
           },
         }
       );
     }
 
-    // 2. Lookup user in PostgreSQL via Prisma, with local store fallback
+    // 2. Lookup user in PostgreSQL via Prisma (with transient connection retry)
     let user = null;
+    let prismaFailed = false;
     try {
-      user = await prisma.user.findUnique({
-        where: { email: normalizedEmail },
-      });
+      user = await withPrismaRetry(
+        () =>
+          prisma.user.findUnique({
+            where: { email: normalizedEmail },
+          }),
+        { retries: 1, delayMs: 150 }
+      );
     } catch (err: unknown) {
-      console.warn("[login] Prisma query failed, trying local file store fallback:", err);
+      prismaFailed = true;
+      console.warn("[login] Prisma query failed:", err);
     }
 
-    if (!user) {
+    // Only consult local file store if PostgreSQL succeeded with no match (legacy local record)
+    // or if DATABASE_URL is not configured at all. Never let stale db.json override a live DB outage.
+    if (!user && (!prismaFailed || !process.env.DATABASE_URL)) {
       try {
         const db = readDb();
         const fileUser = (db.users || []).find((u) => u.email.toLowerCase() === normalizedEmail);
@@ -69,6 +81,17 @@ export async function POST(req: NextRequest) {
       } catch (fileErr) {
         console.warn("[login] Local file store fallback failed:", fileErr);
       }
+    }
+
+    if (!user && prismaFailed) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Database connection is temporarily busy. Please try signing in again in a few seconds.",
+          code: "DB_UNAVAILABLE",
+        },
+        { status: 503 }
+      );
     }
 
     if (!user || !user.passwordHash) {
@@ -134,7 +157,25 @@ export async function POST(req: NextRequest) {
     }
 
     // 5. Create secure session in PostgreSQL
-    await createSession(user.id, user.role as Role);
+    const session = await createSession(user.id, user.role as Role, {
+      rememberMe: rememberMe !== false,
+    });
+
+    // Prewarm hot server caches asynchronously right after sign-in so Overview / Explore / Recommended open fast
+    if (user.onboardingCompleted && (user.role === "student" || user.role === "job_seeker")) {
+      try {
+        const uid = user.id;
+        after(async () => {
+          await Promise.allSettled([
+            loadUnifiedStudentAiBundle(uid, { includeResume: false }),
+            opportunityQueryService.loadAllRawOpportunities(),
+            matchingService.getRecommendedFeed(uid, { limit: 24 }),
+          ]);
+        });
+      } catch {
+        // Ignore outside Next.js request context
+      }
+    }
 
     // Determine redirect destination
     const destination = user.onboardingCompleted
@@ -143,20 +184,33 @@ export async function POST(req: NextRequest) {
         : "/student/dashboard"
       : `/onboarding`;
 
-    return NextResponse.json({
-      success: true,
-      message: "Signed in successfully.",
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        status: user.status,
-        emailVerified: user.emailVerified,
-        onboardingCompleted: user.onboardingCompleted,
+    const response = NextResponse.json(
+      {
+        success: true,
+        message: "Signed in successfully.",
+        user: {
+          id: user.id,
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          status: user.status,
+          emailVerified: user.emailVerified,
+          onboardingCompleted: user.onboardingCompleted,
+        },
+        redirectTo: destination,
       },
-      redirectTo: destination,
+      {
+        headers: {
+          "Cache-Control": "private, no-store, no-cache, must-revalidate",
+        },
+      }
+    );
+
+    await applySessionCookies(response, session.id, session.role, {
+      rememberMe: rememberMe !== false,
     });
+
+    return response;
   } catch (error) {
     console.error("Login API error:", error);
     return NextResponse.json(

@@ -11,8 +11,13 @@ export interface RateLimitResult {
   retryAfterSeconds?: number;
 }
 
-// In-memory store safe for read-only/ephemeral deployment filesystems (e.g. Vercel/containers)
-const RATE_LIMIT_STORE = new Map<string, RateLimitRecord>();
+// In-memory store shared across HMR chunks via globalThis, safe for serverless/containers
+const globalForRateLimit = globalThis as unknown as {
+  __clRateLimitStore?: Map<string, RateLimitRecord>;
+};
+const RATE_LIMIT_STORE: Map<string, RateLimitRecord> =
+  globalForRateLimit.__clRateLimitStore ??
+  (globalForRateLimit.__clRateLimitStore = new Map<string, RateLimitRecord>());
 
 export function checkRateLimit(key: string): RateLimitResult {
   const now = Date.now();
@@ -25,13 +30,20 @@ export function checkRateLimit(key: string): RateLimitResult {
     };
   }
 
-  if (record.lockedUntil && record.lockedUntil > now) {
-    const retryAfterSeconds = Math.ceil((record.lockedUntil - now) / 1000);
+  if (record.lockedUntil) {
+    if (record.lockedUntil > now) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((record.lockedUntil - now) / 1000));
+      return {
+        allowed: false,
+        remainingAttempts: 0,
+        lockedUntil: record.lockedUntil,
+        retryAfterSeconds,
+      };
+    }
+    RATE_LIMIT_STORE.delete(key);
     return {
-      allowed: false,
-      remainingAttempts: 0,
-      lockedUntil: record.lockedUntil,
-      retryAfterSeconds,
+      allowed: true,
+      remainingAttempts: MAX_ATTEMPTS,
     };
   }
 
@@ -47,6 +59,7 @@ export function checkRateLimit(key: string): RateLimitResult {
   return {
     allowed: remaining > 0,
     remainingAttempts: remaining,
+    ...(remaining === 0 ? { retryAfterSeconds: Math.max(1, Math.ceil((record.lastAttempt + WINDOW_MS - now) / 1000)) } : {}),
   };
 }
 

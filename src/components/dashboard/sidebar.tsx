@@ -35,7 +35,27 @@ import {
   MessageSquare,
 } from "lucide-react";
 import { navConfig, type Role } from "./nav-config";
+import { clearClientCache, prefetchJson } from "@/lib/client/fastCache";
 import { cn } from "@/lib/utils";
+
+const PREFETCH_ENDPOINTS: Record<string, string[]> = {
+  "/student/dashboard": [
+    "/api/profile/student?summary=1",
+    "/api/student/applications",
+    "/api/student/saved",
+    "/api/student/recommended?limit=10",
+  ],
+  "/opportunities": [
+    "/api/opportunities?page=1&limit=20",
+    "/api/student/saved",
+  ],
+  "/student/recommended": ["/api/student/recommended?limit=24"],
+  "/student/skill-gap": ["/api/student/recommended?limit=24", "/api/student/saved"],
+  "/student/interview-prep": ["/api/student/recommended?limit=24", "/api/student/saved"],
+  "/student/saved": ["/api/student/saved"],
+  "/student/applications": ["/api/student/applications"],
+  "/student/profile": ["/api/profile/student"],
+};
 
 const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
   LayoutDashboard,
@@ -194,6 +214,12 @@ export function Sidebar({ role, className }: SidebarProps) {
                   key={item.href}
                   href={item.href}
                   title={isCollapsed ? item.label : undefined}
+                  onMouseEnter={() => {
+                    const targets = PREFETCH_ENDPOINTS[item.href];
+                    if (targets) {
+                      targets.forEach((u) => prefetchJson(u, 45_000));
+                    }
+                  }}
                   className={cn(
                     "group flex items-center gap-3 px-[12px] py-2.5 text-sm font-medium transition-colors duration-150 cursor-pointer rounded-xl",
                     isActive
@@ -230,6 +256,7 @@ export function Sidebar({ role, className }: SidebarProps) {
           <button
             type="button"
             onClick={async () => {
+              clearClientCache();
               try {
                 await fetch("/api/auth/logout", { method: "POST" });
               } catch {}

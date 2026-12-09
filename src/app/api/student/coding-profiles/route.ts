@@ -4,6 +4,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { readDb, writeDb } from "@/lib/db";
 import { requireRole, handleAuthError } from "@/lib/auth-guard";
 import { profileService } from "@/lib/services/student/profileService";
+import { prisma } from "@/lib/prisma";
+import { invalidateStudentDataCaches } from "@/lib/cache/serverCache";
+import { invalidateRecommendedCache } from "@/lib/services/matching/matchingService";
 
 export interface GitHubRepoSummary {
   name: string;
@@ -442,20 +445,44 @@ async function fetchLeetCodeStats(rawInput: string): Promise<{ data?: LeetCodePr
 export async function GET(req: NextRequest) {
   try {
     const { user } = await requireRole(["student"], req);
-    const db = readDb();
-    const profile = db.studentProfiles.find((p) => p.userId === user.id);
+    let fileProfile: any = null;
+    try {
+      const db = readDb();
+      fileProfile = db.studentProfiles.find((p) => p.userId === user.id) || null;
+    } catch {
+      fileProfile = null;
+    }
+
+    const dbProfile = await (prisma.studentProfile as any)
+      .findUnique({
+        where: { userId: user.id },
+        select: { githubUrl: true, fieldMetadata: true },
+      })
+      .catch(() => null);
+
+    const meta =
+      dbProfile?.fieldMetadata && typeof dbProfile.fieldMetadata === "object"
+        ? (dbProfile.fieldMetadata as Record<string, any>)
+        : {};
 
     const { searchParams } = new URL(req.url);
     const refresh = searchParams.get("refresh") === "1";
-    let githubInput = searchParams.get("github") ?? profile?.githubUrl ?? "";
-    const leetcodeInput = searchParams.get("leetcode") ?? profile?.leetcodeUrl ?? "";
 
-    if (!githubInput.trim()) {
-      const canonProfile = await profileService.getProfile(user.id).catch(() => null);
-      if (canonProfile?.githubUrl) {
-        githubInput = canonProfile.githubUrl;
-      }
-    }
+    const storedGithub =
+      typeof dbProfile?.githubUrl === "string" && dbProfile.githubUrl.trim()
+        ? dbProfile.githubUrl
+        : fileProfile?.githubUrl || "";
+    const storedLeetcode =
+      typeof meta.leetcodeUrl === "string"
+        ? meta.leetcodeUrl
+        : fileProfile?.leetcodeUrl || "";
+
+    const githubInput = searchParams.has("github")
+      ? searchParams.get("github") || ""
+      : storedGithub;
+    const leetcodeInput = searchParams.has("leetcode")
+      ? searchParams.get("leetcode") || ""
+      : storedLeetcode;
 
     const [githubResult, leetcodeResult] = await Promise.all([
       githubInput.trim()
@@ -486,47 +513,77 @@ export async function POST(req: NextRequest) {
     const githubInput = typeof body?.githubUrl === "string" ? body.githubUrl.trim() : "";
     const leetcodeInput = typeof body?.leetcodeUrl === "string" ? body.leetcodeUrl.trim() : "";
 
-    const db = readDb();
-    let profile = db.studentProfiles.find((p) => p.userId === user.id);
-    if (!profile) {
-      profile = {
-        userId: user.id,
-        skills: [],
-        projects: [],
-        experience: [],
-        certifications: [],
-        achievements: [],
-        updatedAt: new Date().toISOString(),
-      };
-      db.studentProfiles.push(profile);
-    }
-
     const ghUsername = extractUsername(githubInput, "github");
     const lcUsername = extractUsername(leetcodeInput, "leetcode");
 
     const normalizedGithubUrl = ghUsername ? `https://github.com/${ghUsername}` : "";
     const normalizedLeetcodeUrl = lcUsername ? `https://leetcode.com/u/${lcUsername}` : "";
 
-    profile.githubUrl = normalizedGithubUrl || undefined;
-    profile.leetcodeUrl = normalizedLeetcodeUrl || undefined;
-    profile.updatedAt = new Date().toISOString();
-
     try {
+      const db = readDb();
+      if (!db.studentProfiles) db.studentProfiles = [];
+      let profile = db.studentProfiles.find((p) => p.userId === user.id);
+      if (!profile) {
+        profile = {
+          userId: user.id,
+          skills: [],
+          projects: [],
+          experience: [],
+          certifications: [],
+          achievements: [],
+          updatedAt: new Date().toISOString(),
+        };
+        db.studentProfiles.push(profile);
+      }
+      profile.githubUrl = normalizedGithubUrl || undefined;
+      profile.leetcodeUrl = normalizedLeetcodeUrl || undefined;
+      profile.updatedAt = new Date().toISOString();
       writeDb(db);
     } catch {
       // ignore read-only FS
     }
 
-    try {
-      await profileService.updateProfile(user.id, {
-        githubUrl: normalizedGithubUrl || undefined,
-        source: "STUDENT",
-      });
-    } catch {
-      // ignore if Supabase is unreachable
-    }
+    const saveDbPromise = (async () => {
+      try {
+        const dbProfile = await (prisma.studentProfile as any)
+          .findUnique({
+            where: { userId: user.id },
+            select: { id: true, fieldMetadata: true },
+          })
+          .catch(() => null);
 
-    const [githubResult, leetcodeResult] = await Promise.all([
+        const nowIso = new Date().toISOString();
+        if (dbProfile) {
+          const nextMeta =
+            dbProfile.fieldMetadata && typeof dbProfile.fieldMetadata === "object"
+              ? { ...(dbProfile.fieldMetadata as Record<string, any>) }
+              : {};
+          nextMeta.githubUrl = { source: "STUDENT", confirmed: true, updatedAt: nowIso };
+          nextMeta.leetcodeUrl = normalizedLeetcodeUrl;
+          await (prisma.studentProfile as any)
+            .update({
+              where: { id: dbProfile.id },
+              data: {
+                githubUrl: normalizedGithubUrl || null,
+                profileVersion: { increment: 1 },
+                fieldMetadata: nextMeta,
+              },
+            })
+            .catch(() => {});
+        } else {
+          await profileService.updateProfile(user.id, {
+            githubUrl: normalizedGithubUrl,
+            source: "STUDENT",
+            confirmed: true,
+          });
+        }
+      } catch {
+        // ignore if Supabase is unreachable
+      }
+    })();
+
+    const [, githubResult, leetcodeResult] = await Promise.all([
+      saveDbPromise,
       normalizedGithubUrl
         ? fetchGitHubStats(normalizedGithubUrl, true)
         : Promise.resolve({} as { data?: GitHubProfileStats; error?: string }),
@@ -534,6 +591,9 @@ export async function POST(req: NextRequest) {
         ? fetchLeetCodeStats(normalizedLeetcodeUrl)
         : Promise.resolve({} as { data?: LeetCodeProfileStats; error?: string }),
     ]);
+
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
 
     return NextResponse.json({
       success: true,

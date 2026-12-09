@@ -1,11 +1,44 @@
 // src/lib/session.ts
 import { cookies, headers } from "next/headers";
+import type { NextResponse } from "next/server";
 import crypto from "crypto";
-import { prisma } from "@/lib/prisma";
+import { prisma, withPrismaRetry, getPrismaErrorCode } from "@/lib/prisma";
 import { readDb, writeDb } from "@/lib/db";
 
 export const SESSION_COOKIE_NAME = "cl_session";
 export const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60; // 7 days
+const AUTH_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes (explicitly invalidated on logout/profile/reset)
+
+interface CachedAuthEntry {
+  session: Session;
+  user: User;
+  expiresAt: number;
+}
+
+const globalForAuth = globalThis as unknown as {
+  __clAuthCache?: Map<string, CachedAuthEntry>;
+  __clAuthInflight?: Map<string, Promise<{ session: Session; user: User } | null>>;
+};
+const AUTH_CACHE: Map<string, CachedAuthEntry> =
+  globalForAuth.__clAuthCache ?? (globalForAuth.__clAuthCache = new Map<string, CachedAuthEntry>());
+const AUTH_INFLIGHT: Map<string, Promise<{ session: Session; user: User } | null>> =
+  globalForAuth.__clAuthInflight ??
+  (globalForAuth.__clAuthInflight = new Map<string, Promise<{ session: Session; user: User } | null>>());
+
+export function invalidateSessionCache(sessionId?: string, userId?: string): void {
+  if (sessionId) {
+    AUTH_CACHE.delete(sessionId);
+    AUTH_INFLIGHT.delete(sessionId);
+  }
+  if (userId) {
+    for (const [key, entry] of AUTH_CACHE.entries()) {
+      if (entry.user.id === userId) {
+        AUTH_CACHE.delete(key);
+        AUTH_INFLIGHT.delete(key);
+      }
+    }
+  }
+}
 
 export type Role = "student" | "job_seeker" | "admin" | "faculty" | "recruiter" | "institution";
 export type UserStatus = "active" | "suspended" | "deactivated" | "pending_verification";
@@ -32,7 +65,7 @@ export interface User {
   updatedAt: string;
 }
 
-async function shouldUseSecureCookie(): Promise<boolean> {
+export async function shouldUseSecureCookie(): Promise<boolean> {
   if (process.env.COOKIE_SECURE === "true") return true;
   if (process.env.COOKIE_SECURE === "false") return false;
   try {
@@ -41,40 +74,82 @@ async function shouldUseSecureCookie(): Promise<boolean> {
     if (proto) {
       return proto.split(",")[0].trim().toLowerCase() === "https";
     }
+    const host = (hdrs.get("x-forwarded-host") || hdrs.get("host") || "").toLowerCase();
+    if (
+      host.startsWith("localhost") ||
+      host.startsWith("127.") ||
+      host.startsWith("[::1]")
+    ) {
+      return false;
+    }
   } catch {
     // Fallback outside request context
   }
   return process.env.NODE_ENV === "production";
 }
 
-export async function createSession(userId: string, role: Role): Promise<Session> {
+export function getSessionCookieOptions(rememberMe: boolean, secureCookie: boolean, maxAgeSeconds: number = SESSION_MAX_AGE_SECONDS) {
+  return {
+    httpOnly: true,
+    secure: secureCookie,
+    sameSite: "lax" as const,
+    path: "/",
+    ...(rememberMe ? { maxAge: maxAgeSeconds } : {}),
+  };
+}
+
+export async function applySessionCookies(
+  response: NextResponse,
+  sessionId: string,
+  role: Role,
+  options?: { rememberMe?: boolean }
+): Promise<void> {
+  const rememberMe = options?.rememberMe !== false;
+  const secureCookie = await shouldUseSecureCookie();
+  const cookieOptions = getSessionCookieOptions(rememberMe, secureCookie);
+  response.cookies.set(SESSION_COOKIE_NAME, sessionId, cookieOptions);
+  response.cookies.set("cl_role", role, cookieOptions);
+}
+
+export async function createSession(
+  userId: string,
+  role: Role,
+  options?: { rememberMe?: boolean }
+): Promise<Session> {
+  invalidateSessionCache(undefined, userId);
+  const rememberMe = options?.rememberMe !== false;
+  const ttlSeconds = rememberMe ? SESSION_MAX_AGE_SECONDS : 24 * 60 * 60;
   const sessionId = `sess_${crypto.randomBytes(32).toString("hex")}`;
   const now = Date.now();
-  const expiresDate = new Date(now + SESSION_MAX_AGE_SECONDS * 1000);
+  const expiresDate = new Date(now + ttlSeconds * 1000);
 
   let session: Session | null = null;
 
   try {
-    // Try Prisma first
-    prisma.session
-      .deleteMany({
-        where: {
-          OR: [
-            { expiresAt: { lte: new Date() } },
-            { userId, expiresAt: { lte: expiresDate } },
-          ],
-        },
-      })
-      .catch(() => {});
-
-    const created = await prisma.session.create({
-      data: {
-        id: sessionId,
-        userId,
-        role,
-        expiresAt: expiresDate,
+    // Create the new session first (with transient connection retry).
+    // Never run an unawaited deleteMany matching this user's active sessions, as it can delete the newly created session.
+    const created = await withPrismaRetry(
+      async () => {
+        try {
+          return await prisma.session.create({
+            data: {
+              id: sessionId,
+              userId,
+              role,
+              expiresAt: expiresDate,
+            },
+          });
+        } catch (err) {
+          // If a connection drop happened after insert on retry, return the existing session row
+          if (getPrismaErrorCode(err) === "P2002") {
+            const existing = await prisma.session.findUnique({ where: { id: sessionId } });
+            if (existing) return existing;
+          }
+          throw err;
+        }
       },
-    });
+      { retries: 1, delayMs: 150 }
+    );
 
     session = {
       id: created.id,
@@ -83,6 +158,15 @@ export async function createSession(userId: string, role: Role): Promise<Session
       expiresAt: created.expiresAt.getTime(),
       createdAt: created.createdAt.toISOString(),
     };
+
+    // Sweep only expired sessions safely in the background after creation
+    prisma.session
+      .deleteMany({
+        where: {
+          expiresAt: { lte: new Date() },
+        },
+      })
+      .catch(() => {});
   } catch (err: unknown) {
     console.warn("[session] Prisma session creation failed, falling back to local file store:", err);
   }
@@ -98,7 +182,7 @@ export async function createSession(userId: string, role: Role): Promise<Session
         expiresAt: expiresDate.getTime(),
         createdAt: new Date().toISOString(),
       };
-      db.sessions = db.sessions.filter((s) => s.expiresAt > now && s.userId !== userId);
+      db.sessions = db.sessions.filter((s) => s.expiresAt > now);
       db.sessions.push(newSession);
       writeDb(db);
       session = newSession;
@@ -108,25 +192,19 @@ export async function createSession(userId: string, role: Role): Promise<Session
     }
   }
 
-  // Set secure HTTP-only session cookie
+  // Set secure HTTP-only session cookies when inside a Next.js request scope
   const secureCookie = await shouldUseSecureCookie();
-  const cookieStore = await cookies();
-  cookieStore.set(SESSION_COOKIE_NAME, sessionId, {
-    httpOnly: true,
-    secure: secureCookie,
-    sameSite: "lax",
-    path: "/",
-    maxAge: SESSION_MAX_AGE_SECONDS,
-  });
-
-  // Set companion role cookie for Edge middleware routing
-  cookieStore.set("cl_role", role, {
-    httpOnly: true,
-    secure: secureCookie,
-    sameSite: "lax",
-    path: "/",
-    maxAge: SESSION_MAX_AGE_SECONDS,
-  });
+  const cookieOptions = getSessionCookieOptions(rememberMe, secureCookie, ttlSeconds);
+  try {
+    const cookieStore = await cookies();
+    cookieStore.set(SESSION_COOKIE_NAME, sessionId, cookieOptions);
+    cookieStore.set("cl_role", role, cookieOptions);
+  } catch (cookieErr: unknown) {
+    const msg = cookieErr instanceof Error ? cookieErr.message : "";
+    if (!msg.includes("outside a request scope")) {
+      throw cookieErr;
+    }
+  }
 
   return session;
 }
@@ -135,9 +213,13 @@ export async function getSessionFromDb(sessionId: string): Promise<Session | nul
   if (!sessionId) return null;
 
   try {
-    const sessionRecord = await prisma.session.findUnique({
-      where: { id: sessionId },
-    });
+    const sessionRecord = await withPrismaRetry(
+      () =>
+        prisma.session.findUnique({
+          where: { id: sessionId },
+        }),
+      { retries: 1, delayMs: 120 }
+    );
 
     if (sessionRecord) {
       const now = Date.now();
@@ -170,30 +252,71 @@ export async function getSessionFromDb(sessionId: string): Promise<Session | nul
   }
 }
 
-export async function getCurrentUser(): Promise<{ session: Session; user: User } | null> {
+export async function resolveAuthContext(
+  sessionId: string
+): Promise<{ session: Session; user: User } | null> {
+  if (!sessionId) return null;
+
+  const now = Date.now();
+  const cached = AUTH_CACHE.get(sessionId);
+  if (cached && cached.expiresAt > now && cached.session.expiresAt > now) {
+    return { session: cached.session, user: cached.user };
+  }
+
+  const inflight = AUTH_INFLIGHT.get(sessionId);
+  if (inflight) {
+    return inflight;
+  }
+
+  const loadPromise = resolveAuthContextUncached(sessionId).finally(() => {
+    if (AUTH_INFLIGHT.get(sessionId) === loadPromise) {
+      AUTH_INFLIGHT.delete(sessionId);
+    }
+  });
+  AUTH_INFLIGHT.set(sessionId, loadPromise);
+  return loadPromise;
+}
+
+async function resolveAuthContextUncached(
+  sessionId: string
+): Promise<{ session: Session; user: User } | null> {
+  const now = Date.now();
+
+  let session: Session | null = null;
+  let user: User | null = null;
+  let hasIncludedUser = false;
+
   try {
-    const cookieStore = await cookies();
-    const sessionCookie = cookieStore.get(SESSION_COOKIE_NAME);
-    if (!sessionCookie?.value) return null;
+    const sessionRecord = await withPrismaRetry(
+      () =>
+        prisma.session.findUnique({
+          where: { id: sessionId },
+          include: { user: true },
+        }),
+      { retries: 1, delayMs: 120 }
+    );
 
-    const session = await getSessionFromDb(sessionCookie.value);
-    if (!session) return null;
+    if (sessionRecord) {
+      if (sessionRecord.expiresAt.getTime() <= now) {
+        prisma.session.delete({ where: { id: sessionId } }).catch(() => {});
+        AUTH_CACHE.delete(sessionId);
+        return null;
+      }
 
-    let user: User | null = null;
+      session = {
+        id: sessionRecord.id,
+        userId: sessionRecord.userId,
+        role: sessionRecord.role as Role,
+        expiresAt: sessionRecord.expiresAt.getTime(),
+        createdAt: sessionRecord.createdAt.toISOString(),
+      };
 
-    try {
-      const userRecord = await prisma.user.findUnique({
-        where: { id: session.userId },
-      });
+      hasIncludedUser = Boolean(sessionRecord.user);
+      const userRecord =
+        sessionRecord.user ||
+        (await prisma.user.findUnique({ where: { id: sessionRecord.userId } }).catch(() => null));
 
       if (userRecord) {
-        if (
-          userRecord.status === "deactivated" ||
-          userRecord.status === "suspended"
-        ) {
-          return null;
-        }
-
         user = {
           id: userRecord.id,
           name: userRecord.name || "",
@@ -208,24 +331,56 @@ export async function getCurrentUser(): Promise<{ session: Session; user: User }
           updatedAt: userRecord.updatedAt.toISOString(),
         };
       }
-    } catch {
-      // Prisma user lookup fallback
     }
+  } catch (err: unknown) {
+    console.warn("[session] Prisma auth lookup failed, falling back to local store:", err);
+  }
 
-    if (!user) {
+  if (!session || !user) {
+    try {
       const db = readDb();
-      const fileUser = (db.users || []).find((u) => u.id === session.userId);
-      if (fileUser) {
-        if (fileUser.status === "deactivated" || fileUser.status === "suspended") {
-          return null;
-        }
-        user = fileUser;
+      if (!session) {
+        const fileSession = (db.sessions || []).find((s) => s.id === sessionId);
+        if (!fileSession || fileSession.expiresAt <= now) return null;
+        session = fileSession;
       }
+      if (!user) {
+        const fileUser = (db.users || []).find((u) => u.id === session!.userId);
+        if (fileUser) user = fileUser;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  if (!session || !user) return null;
+
+  // Only cache real Prisma responses with active, onboarded sessions (avoids stale test mock state)
+  if (hasIncludedUser && user.status === "active" && user.onboardingCompleted) {
+    AUTH_CACHE.set(sessionId, {
+      session,
+      user,
+      expiresAt: Math.min(now + AUTH_CACHE_TTL_MS, session.expiresAt),
+    });
+  }
+
+  return { session, user };
+}
+
+export async function getCurrentUser(): Promise<{ session: Session; user: User } | null> {
+  try {
+    const cookieStore = await cookies();
+    const sessionCookie = cookieStore.get(SESSION_COOKIE_NAME);
+    if (!sessionCookie?.value) return null;
+
+    const auth = await resolveAuthContext(sessionCookie.value);
+    if (!auth) return null;
+
+    if (auth.user.status === "deactivated" || auth.user.status === "suspended") {
+      return null;
     }
 
-    if (!user) return null;
-
-    return { session, user };
+    return auth;
   } catch {
     return null;
   }
@@ -238,6 +393,7 @@ export async function destroySession(): Promise<void> {
     const sessionId = sessionCookie?.value;
 
     if (sessionId) {
+      invalidateSessionCache(sessionId);
       // 1. Prisma session delete with isolated error boundary so failures don't abort cookie wipe
       try {
         await prisma.session.delete({ where: { id: sessionId } });
@@ -258,10 +414,11 @@ export async function destroySession(): Promise<void> {
     }
 
     // 3. Unconditionally wipe both cookies with exact same parameters (HttpOnly, SameSite, Path)
+    const secureCookie = await shouldUseSecureCookie();
     try {
       cookieStore.set(SESSION_COOKIE_NAME, "", {
         httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
+        secure: secureCookie,
         sameSite: "lax",
         path: "/",
         maxAge: 0,
@@ -269,7 +426,7 @@ export async function destroySession(): Promise<void> {
       });
       cookieStore.set("cl_role", "", {
         httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
+        secure: secureCookie,
         sameSite: "lax",
         path: "/",
         maxAge: 0,

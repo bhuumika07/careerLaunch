@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import crypto from "crypto";
-import { prisma } from "@/lib/prisma";
+import { prisma, withPrismaRetry } from "@/lib/prisma";
 import { requireAuth, handleAuthError } from "@/lib/auth-guard";
+import { invalidateSessionCache } from "@/lib/session";
 import { getAppBaseUrl, isEmailServiceConfigured, sendAuthEmail } from "@/lib/email/mailer";
 
 const verifySchema = z.object({
@@ -16,7 +17,7 @@ const resendByEmailSchema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
 
     // Public resend-by-email flow for users blocked at login
     const resendParsed = resendByEmailSchema.safeParse(body);
@@ -36,15 +37,19 @@ export async function POST(req: NextRequest) {
       }
       recordFailedAttempt(rateKey);
 
-      const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+      const user = await withPrismaRetry(
+        () => prisma.user.findUnique({ where: { email: normalizedEmail } }),
+        { retries: 1, delayMs: 150 }
+      );
       if (user && !user.emailVerified) {
         await prisma.verificationToken.deleteMany({
           where: { userId: user.id, type: "email_verification" },
         });
         const token = crypto.randomBytes(32).toString("hex");
+        const tokenId = `vt_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
         await prisma.verificationToken.create({
           data: {
-            id: `vt_${Date.now()}`,
+            id: tokenId,
             token,
             userId: user.id,
             email: user.email,
@@ -53,8 +58,9 @@ export async function POST(req: NextRequest) {
             used: false,
           },
         });
-        const verifyUrl = `${getAppBaseUrl(req)}/verify-email?token=${token}`;
-        await sendAuthEmail({
+        const verifyPath = `/verify-email?token=${token}`;
+        const verifyUrl = `${getAppBaseUrl(req)}${verifyPath}`;
+        const emailResult = await sendAuthEmail({
           to: user.email,
           subject: "Verify your CareerLaunch email",
           text: `Verify your CareerLaunch email address (valid for 24 hours):\n${verifyUrl}`,
@@ -64,6 +70,18 @@ export async function POST(req: NextRequest) {
             <p style="margin:24px 0;"><a href="${verifyUrl}" style="background:#FB8500;color:#023047;padding:12px 22px;border-radius:999px;text-decoration:none;font-weight:700;display:inline-block;">Verify Email</a></p>
           </div>`,
         });
+
+        if (isEmailServiceConfigured() && !emailResult.sent) {
+          const allowDevLink = process.env.NODE_ENV !== "production";
+          return NextResponse.json(
+            {
+              success: false,
+              error: "Email delivery service is currently unavailable. Please try again shortly.",
+              ...(allowDevLink ? { verificationLink: verifyPath } : {}),
+            },
+            { status: 502 }
+          );
+        }
       }
 
       return NextResponse.json({
@@ -84,9 +102,13 @@ export async function POST(req: NextRequest) {
     const { token } = result.data;
     const now = new Date();
 
-    const tokenRecord = await prisma.verificationToken.findUnique({
-      where: { token },
-    });
+    const tokenRecord = await withPrismaRetry(
+      () =>
+        prisma.verificationToken.findUnique({
+          where: { token },
+        }),
+      { retries: 1, delayMs: 150 }
+    );
 
     if (!tokenRecord || tokenRecord.type !== "email_verification" || tokenRecord.used) {
       return NextResponse.json(
@@ -102,15 +124,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await prisma.user.update({
-      where: { id: tokenRecord.userId },
-      data: { emailVerified: true },
-    });
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: tokenRecord.userId },
+        data: { emailVerified: true },
+      }),
+      prisma.verificationToken.update({
+        where: { id: tokenRecord.id },
+        data: { used: true },
+      }),
+    ]);
 
-    await prisma.verificationToken.update({
-      where: { id: tokenRecord.id },
-      data: { used: true },
-    });
+    invalidateSessionCache(undefined, tokenRecord.userId);
 
     try {
       const { readDb, writeDb } = await import("@/lib/db");
@@ -161,7 +186,7 @@ export async function PUT(req: NextRequest) {
     const token = crypto.randomBytes(32).toString("hex");
     await prisma.verificationToken.create({
       data: {
-        id: `vt_${Date.now()}`,
+        id: `vt_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
         token,
         userId: user.id,
         email: user.email,
@@ -174,7 +199,7 @@ export async function PUT(req: NextRequest) {
     const verifyPath = `/verify-email?token=${token}`;
     const verifyUrl = `${getAppBaseUrl(req)}${verifyPath}`;
 
-    await sendAuthEmail({
+    const emailResult = await sendAuthEmail({
       to: user.email,
       subject: "Verify your CareerLaunch email",
       text: `Verify your CareerLaunch email address by clicking the link below (valid for 24 hours):\n${verifyUrl}`,
@@ -184,6 +209,18 @@ export async function PUT(req: NextRequest) {
         <p style="margin:24px 0;"><a href="${verifyUrl}" style="background:#FB8500;color:#023047;padding:12px 22px;border-radius:999px;text-decoration:none;font-weight:700;display:inline-block;">Verify Email</a></p>
       </div>`,
     });
+
+    if (isEmailServiceConfigured() && !emailResult.sent) {
+      const allowDevLink = process.env.NODE_ENV !== "production";
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Email delivery service is currently unavailable. Please try again shortly.",
+          ...(allowDevLink ? { verificationLink: verifyPath } : {}),
+        },
+        { status: 502 }
+      );
+    }
 
     const allowDevLink = process.env.NODE_ENV !== "production" && !isEmailServiceConfigured();
 

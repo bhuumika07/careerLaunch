@@ -17,10 +17,17 @@ import { Label } from "@/components/ui/label";
 import { evaluatePasswordStrength } from "@/lib/auth-utils";
 import { cn } from "@/lib/utils";
 
+function sanitizeRedirect(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return null;
+  return trimmed;
+}
+
 function RegisterForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const redirectTarget = searchParams.get("redirect");
+  const redirectTarget = sanitizeRedirect(searchParams.get("redirect"));
 
   // Form fields (prefill from homepage teaser if provided)
   const [name, setName] = React.useState(searchParams.get("name") || "");
@@ -33,12 +40,20 @@ function RegisterForm() {
   // Status
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [errorCode, setErrorCode] = React.useState<string | null>(null);
+  const [devVerifyLink, setDevVerifyLink] = React.useState<string | null>(null);
 
   const passwordStrength = evaluatePasswordStrength(password);
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setErrorCode(null);
+
+    if (name.trim().length < 2) {
+      setError("Please enter your full name (at least 2 characters).");
+      return;
+    }
 
     if (password !== confirmPassword) {
       setError("Passwords do not match.");
@@ -46,7 +61,7 @@ function RegisterForm() {
     }
 
     if (passwordStrength.score < 2) {
-      setError("Please choose a stronger password before proceeding.");
+      setError("Password must be at least 8 characters and include uppercase & lowercase letters, a number, or a symbol.");
       return;
     }
 
@@ -62,27 +77,33 @@ function RegisterForm() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name,
-          email,
+          name: name.trim(),
+          email: email.trim(),
           password,
           role: "student",
           termsAccepted: true,
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
 
-      if (!res.ok || !data.success) {
-        setError(data.error || "Registration failed. Please try again.");
+      if (!res.ok || !data?.success) {
+        setError(data?.error || `Registration failed (HTTP ${res.status}). Please try again.`);
+        setErrorCode(data?.code || null);
         setLoading(false);
         return;
       }
 
-      // Successful registration -> route to verification notice if required, else redirect target or onboarding
+      // Successful registration -> route to verification notice if required, else full redirect so cookies take effect
       if (data.requiresEmailVerification) {
-        router.push(data.redirectTo || "/login?verify=sent");
+        if (data.verificationLink) {
+          setDevVerifyLink(data.verificationLink);
+          setLoading(false);
+          return;
+        }
+        router.push(data.redirectTo || `/login?verify=sent&email=${encodeURIComponent(email.trim())}`);
       } else {
-        router.push(redirectTarget || data.redirectTo || "/onboarding");
+        window.location.assign(redirectTarget || data.redirectTo || "/onboarding");
       }
     } catch {
       setError("An unexpected network error occurred. Please try again.");
@@ -90,12 +111,41 @@ function RegisterForm() {
     }
   };
 
+  if (devVerifyLink) {
+    return (
+      <div className="w-full space-y-4 text-center">
+        <div className="p-6 rounded-2xl border border-[#A3D977] bg-[#EAF3E2] text-[#173D32] space-y-3">
+          <h2 className="font-heading text-xl font-bold">Account Created</h2>
+          <p className="text-xs leading-relaxed">
+            Verification email delivery is unavailable in this local environment. Click below to verify your email address directly:
+          </p>
+          <Link
+            href={devVerifyLink}
+            className="inline-flex items-center justify-center rounded-full bg-[#173D32] text-white px-5 py-2.5 text-xs font-semibold hover:opacity-90"
+          >
+            Verify Email Now →
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="w-full space-y-4">
       {error && (
-        <div className="p-3 rounded-xl border border-danger/50 bg-danger/15 text-foreground text-xs flex items-center gap-2.5">
-          <AlertCircle className="size-4 text-danger shrink-0" />
-          <span>{error}</span>
+        <div className="p-3 rounded-xl border border-danger/50 bg-danger/15 text-foreground text-xs flex flex-col gap-1.5">
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="size-4 text-danger shrink-0" />
+            <span>{error}</span>
+          </div>
+          {errorCode === "EMAIL_EXISTS" && (
+            <Link
+              href={`/login?email=${encodeURIComponent(email.trim())}`}
+              className="text-[11px] font-semibold text-link underline underline-offset-2 pl-6"
+            >
+              Sign in with this email instead →
+            </Link>
+          )}
         </div>
       )}
 
@@ -118,6 +168,8 @@ function RegisterForm() {
               <UserIcon className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
               <Input
                 id="reg-name"
+                name="name"
+                autoComplete="name"
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -136,7 +188,9 @@ function RegisterForm() {
               <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
               <Input
                 id="reg-email"
+                name="email"
                 type="email"
+                autoComplete="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -165,7 +219,9 @@ function RegisterForm() {
               <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
               <Input
                 id="reg-password"
+                name="password"
                 type={showPassword ? "text" : "password"}
+                autoComplete="new-password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -232,7 +288,9 @@ function RegisterForm() {
               <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
               <Input
                 id="reg-confirm"
+                name="confirmPassword"
                 type={showPassword ? "text" : "password"}
+                autoComplete="new-password"
                 required
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}

@@ -2,35 +2,89 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
-import { Lock, ArrowRight, CheckCircle2, AlertCircle, Eye, EyeOff } from "lucide-react";
+import { useSearchParams } from "next/navigation";
+import { Lock, ArrowRight, CheckCircle2, AlertCircle, Eye, EyeOff, Loader2 } from "lucide-react";
 import { PillButton } from "@/components/ui/pill-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { evaluatePasswordStrength } from "@/lib/auth-utils";
-import { cn } from "@/lib/utils";
 
 function ResetPasswordForm() {
-  const router = useRouter();
   const searchParams = useSearchParams();
-  const token = searchParams.get("token") || "";
+  const token = (searchParams.get("token") || "").trim();
 
   const [password, setPassword] = React.useState("");
   const [confirmPassword, setConfirmPassword] = React.useState("");
   const [showPassword, setShowPassword] = React.useState(false);
 
+  const [validatingToken, setValidatingToken] = React.useState(Boolean(token));
+  const [tokenInvalidInfo, setTokenInvalidInfo] = React.useState<{
+    code?: string;
+    message: string;
+  } | null>(
+    token
+      ? null
+      : {
+          code: "TOKEN_MISSING",
+          message: "Reset token is missing or invalid. Please request a new reset link.",
+        }
+  );
+
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [success, setSuccess] = React.useState(false);
 
+  // Synchronous ref guard prevents double-clicks / Enter+click race from firing 2 POST requests
+  const submittingRef = React.useRef(false);
+
   const passwordStrength = evaluatePasswordStrength(password);
+
+  // Validate token on initial load before asking the user to type a new password
+  React.useEffect(() => {
+    if (!token) return;
+    let active = true;
+
+    fetch(`/api/auth/reset-password?token=${encodeURIComponent(token)}`, { cache: "no-store" })
+      .then((res) => res.json().catch(() => null).then((data) => ({ ok: res.ok, data })))
+      .then(({ ok, data }) => {
+        if (!active) return;
+        if (!ok || !data?.valid) {
+          setTokenInvalidInfo({
+            code: data?.code,
+            message: data?.error || "This password reset link is invalid or has already been used.",
+          });
+        }
+        setValidatingToken(false);
+      })
+      .catch(() => {
+        if (active) setValidatingToken(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
+  // Redirect cleanly after success
+  React.useEffect(() => {
+    if (!success) return;
+    const timer = setTimeout(() => {
+      window.location.assign("/login?reset=success");
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [success]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || success) return;
+
     setError(null);
 
     if (!token) {
-      setError("Reset token is missing or invalid. Please request a new link.");
+      setTokenInvalidInfo({
+        code: "TOKEN_MISSING",
+        message: "Reset token is missing or invalid. Please request a new link.",
+      });
       return;
     }
 
@@ -40,10 +94,11 @@ function ResetPasswordForm() {
     }
 
     if (passwordStrength.score < 2) {
-      setError("Please choose a stronger password.");
+      setError("Please choose a stronger password (8+ chars with uppercase/lowercase, number, or symbol).");
       return;
     }
 
+    submittingRef.current = true;
     setLoading(true);
 
     try {
@@ -53,23 +108,38 @@ function ResetPasswordForm() {
         body: JSON.stringify({ token, password }),
       });
 
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        setError(data.error || "Failed to reset password.");
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        if (data?.code === "TOKEN_USED" || data?.code === "TOKEN_EXPIRED" || data?.code === "TOKEN_INVALID") {
+          setTokenInvalidInfo({
+            code: data.code,
+            message: data.error || "Invalid or previously used reset token.",
+          });
+        } else {
+          setError(data?.error || `Failed to reset password (HTTP ${res.status}).`);
+        }
+        submittingRef.current = false;
         setLoading(false);
         return;
       }
 
       setSuccess(true);
       setLoading(false);
-      setTimeout(() => {
-        router.push("/login");
-      }, 2000);
     } catch {
       setError("Network error occurred. Please try again.");
+      submittingRef.current = false;
       setLoading(false);
     }
   };
+
+  if (validatingToken) {
+    return (
+      <div className="min-h-[300px] flex flex-col items-center justify-center gap-3 text-muted-foreground text-sm">
+        <Loader2 className="size-6 animate-spin text-primary" />
+        <span>Validating your reset link...</span>
+      </div>
+    );
+  }
 
   return (
     <div className="w-full space-y-6">
@@ -100,11 +170,47 @@ function ResetPasswordForm() {
               Your password has been securely updated. Redirecting to sign in...
             </p>
           </div>
-          <Link href="/login">
+          <Link href="/login?reset=success">
             <PillButton variant="primary" size="md" className="w-full justify-center">
               Sign In Now
             </PillButton>
           </Link>
+        </div>
+      ) : tokenInvalidInfo ? (
+        <div className="p-6 rounded-2xl border border-danger/40 bg-danger/10 space-y-4 text-center">
+          <div className="size-12 rounded-full bg-danger/20 text-danger flex items-center justify-center mx-auto">
+            <AlertCircle className="size-6 text-danger" />
+          </div>
+          <div className="space-y-1.5">
+            <h3 className="font-heading text-lg font-bold text-foreground">
+              {tokenInvalidInfo.code === "TOKEN_USED"
+                ? "Reset Link Already Used"
+                : tokenInvalidInfo.code === "TOKEN_EXPIRED"
+                ? "Reset Link Expired"
+                : "Invalid Reset Link"}
+            </h3>
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              {tokenInvalidInfo.message}
+            </p>
+          </div>
+          <div className="flex flex-col gap-2.5 pt-1">
+            {tokenInvalidInfo.code === "TOKEN_USED" && (
+              <Link href="/login">
+                <PillButton variant="primary" size="md" className="w-full justify-center">
+                  Sign In with Your Password
+                </PillButton>
+              </Link>
+            )}
+            <Link href="/forgot-password">
+              <PillButton
+                variant={tokenInvalidInfo.code === "TOKEN_USED" ? "secondary" : "primary"}
+                size="md"
+                className="w-full justify-center"
+              >
+                Request New Reset Link
+              </PillButton>
+            </Link>
+          </div>
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="space-y-5">
@@ -124,7 +230,9 @@ function ResetPasswordForm() {
               <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
               <Input
                 id="new-password"
+                name="password"
                 type={showPassword ? "text" : "password"}
+                autoComplete="new-password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -171,7 +279,9 @@ function ResetPasswordForm() {
               <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
               <Input
                 id="confirm-new-password"
+                name="confirmPassword"
                 type={showPassword ? "text" : "password"}
+                autoComplete="new-password"
                 required
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
@@ -188,7 +298,7 @@ function ResetPasswordForm() {
             type="submit"
             variant="primary"
             size="lg"
-            disabled={loading}
+            disabled={loading || success}
             className="w-full justify-center text-sm font-semibold shadow-lg shadow-primary/20 cursor-pointer"
             icon={<ArrowRight className="size-4" />}
           >

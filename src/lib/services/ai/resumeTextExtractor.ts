@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { readDb } from "@/lib/db";
+import { getCachedValue, setCachedValue } from "@/lib/cache/serverCache";
 
 export interface StoredResumePayload {
   fileName: string;
@@ -15,24 +16,151 @@ export interface ExtractedResumeText {
   extractor: "pdf" | "docx" | "text";
 }
 
+const RESUME_TEXT_TTL_MS = 30 * 60 * 1000;
+
+function detectExtractor(fileName?: string, mimeType?: string): "pdf" | "docx" | "text" {
+  const lowerName = (fileName || "").toLowerCase();
+  const lowerMime = (mimeType || "").toLowerCase();
+  if (lowerMime.includes("pdf") || lowerName.endsWith(".pdf")) return "pdf";
+  if (
+    lowerMime.includes("wordprocessingml") ||
+    lowerMime.includes("msword") ||
+    lowerName.endsWith(".docx")
+  ) {
+    return "docx";
+  }
+  return "text";
+}
+
+export interface LoadedResumeTextResult {
+  resumeMeta: StoredResumePayload;
+  extracted: ExtractedResumeText;
+}
+
+/**
+ * Fast cached loader returning the student's active resume metadata + extracted plain text.
+ * Checks globalThis cache first, then PostgreSQL extractedText (without downloading parsedData.dataUrl),
+ * and only parses base64 PDF/DOCX once before persisting extractedText back to ResumeVersion.
+ */
+export async function loadStudentResumeText(userId: string): Promise<LoadedResumeTextResult | null> {
+  const isRealPrisma = typeof (prisma as any)?.$disconnect === "function";
+  if (isRealPrisma) {
+    const cached = getCachedValue<LoadedResumeTextResult>("resume_text", userId);
+    if (cached) return cached;
+  }
+
+  try {
+    const activeVer = await prisma.resumeVersion.findFirst({
+      where: {
+        resume: { studentId: userId },
+        isActive: true,
+      },
+      orderBy: [{ uploadedAt: "desc" }, { versionNumber: "desc" }],
+      select: {
+        id: true,
+        originalFileName: true,
+        fileSize: true,
+        mimeType: true,
+        uploadedAt: true,
+        extractedText: true,
+      },
+    });
+    if (activeVer) {
+      const meta: StoredResumePayload = {
+        fileName: activeVer.originalFileName,
+        fileSize: activeVer.fileSize,
+        mimeType: activeVer.mimeType,
+        uploadedAt: activeVer.uploadedAt?.toISOString?.() || undefined,
+        dataUrl: "",
+      };
+
+      const savedText = (activeVer.extractedText || "").trim();
+      const savedWordCount = savedText ? savedText.split(/\s+/).filter(Boolean).length : 0;
+      if (savedWordCount >= 15) {
+        const result: LoadedResumeTextResult = {
+          resumeMeta: meta,
+          extracted: {
+            text: savedText,
+            wordCount: savedWordCount,
+            extractor: detectExtractor(activeVer.originalFileName, activeVer.mimeType),
+          },
+        };
+        if (isRealPrisma) setCachedValue("resume_text", userId, result, RESUME_TEXT_TTL_MS);
+        return result;
+      }
+
+      // Need one-time extraction from parsedData.dataUrl
+      const verWithData = await prisma.resumeVersion
+        .findUnique({
+          where: { id: activeVer.id },
+          select: { parsedData: true },
+        })
+        .catch(() => null);
+      const parsedObj = (verWithData?.parsedData as Record<string, unknown> | null) || null;
+      const dataUrl = typeof parsedObj?.dataUrl === "string" ? parsedObj.dataUrl : "";
+      if (dataUrl) {
+        meta.dataUrl = dataUrl;
+        const extracted = await extractTextFromResumePayload(meta);
+        if (extracted.wordCount >= 15 && isRealPrisma) {
+          prisma.resumeVersion
+            .update({
+              where: { id: activeVer.id },
+              data: { extractedText: extracted.text },
+            })
+            .catch(() => {});
+        }
+        const result: LoadedResumeTextResult = {
+          resumeMeta: { ...meta, dataUrl: "" },
+          extracted,
+        };
+        if (isRealPrisma) setCachedValue("resume_text", userId, result, RESUME_TEXT_TTL_MS);
+        return result;
+      }
+    }
+  } catch {
+    // Fall back to db.json below
+  }
+
+  try {
+    const db = readDb();
+    const legacyProfile = (db.studentProfiles || []).find((p) => p.userId === userId) as
+      | { resume?: StoredResumePayload | null }
+      | undefined;
+    if (legacyProfile?.resume?.dataUrl) {
+      const extracted = await extractTextFromResumePayload(legacyProfile.resume);
+      const result: LoadedResumeTextResult = {
+        resumeMeta: {
+          fileName: legacyProfile.resume.fileName,
+          fileSize: legacyProfile.resume.fileSize,
+          mimeType: legacyProfile.resume.mimeType,
+          uploadedAt: legacyProfile.resume.uploadedAt,
+          dataUrl: "",
+        },
+        extracted,
+      };
+      if (isRealPrisma) setCachedValue("resume_text", userId, result, RESUME_TEXT_TTL_MS);
+      return result;
+    }
+  } catch {
+    // ignore
+  }
+
+  return null;
+}
+
 /**
  * Loads the student's active uploaded resume payload from Prisma (or db.json fallback).
  */
 export async function loadStudentResume(userId: string): Promise<StoredResumePayload | null> {
   try {
-    const activeResume = await prisma.resume.findFirst({
-      where: { studentId: userId },
-      orderBy: { createdAt: "desc" },
-      include: {
-        versions: {
-          where: { isActive: true },
-          orderBy: { versionNumber: "desc" },
-          take: 1,
-        },
+    const activeVer = await prisma.resumeVersion.findFirst({
+      where: {
+        resume: { studentId: userId },
+        isActive: true,
       },
+      orderBy: [{ uploadedAt: "desc" }, { versionNumber: "desc" }],
     });
 
-    const activeVer = activeResume?.versions?.[0];
     const parsedObj = (activeVer?.parsedData as Record<string, unknown> | null) || null;
     const dataUrl = typeof parsedObj?.dataUrl === "string" ? parsedObj.dataUrl : "";
     if (activeVer && dataUrl) {

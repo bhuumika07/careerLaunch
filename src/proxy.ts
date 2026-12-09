@@ -71,6 +71,7 @@ export const config = {
     "/resume/:path*",
     "/resume",
     "/onboarding/:path*",
+    "/onboarding",
     "/settings/:path*",
     "/opportunities/:path*",
     "/opportunities",

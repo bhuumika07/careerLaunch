@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { PillButton } from "@/components/ui/pill-button";
 import { Tooltip } from "@/components/ui/tooltip";
+import { cachedFetchJson, getCachedJsonSnapshot, invalidateClientCache } from "@/lib/client/fastCache";
 
 interface SavedItemDto {
   bookmarkId: string;
@@ -33,15 +34,22 @@ interface SavedItemDto {
 }
 
 export default function StudentSavedOpportunitiesPage() {
-  const [savedItems, setSavedItems] = React.useState<SavedItemDto[]>([]);
-  const [loading, setLoading] = React.useState(true);
+  const initialSaved = getCachedJsonSnapshot<any>("/api/student/saved");
+  const [savedItems, setSavedItems] = React.useState<SavedItemDto[]>(initialSaved?.saved || []);
+  const [loading, setLoading] = React.useState(!initialSaved);
 
   const fetchSaved = React.useCallback(async () => {
+    const snap = getCachedJsonSnapshot<any>("/api/student/saved");
+    if (!snap) setLoading(true);
     try {
-      setLoading(true);
-      const res = await fetch("/api/student/saved");
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const res = await cachedFetchJson<any>("/api/student/saved", {
+        staleTimeMs: 25_000,
+        onRevalidate: (fresh) => {
+          if (fresh?.success) setSavedItems(fresh.saved || []);
+        },
+      });
+      const data = res.data;
+      if (res.ok && data?.success) {
         setSavedItems(data.saved || []);
       }
     } catch (err) {
@@ -61,6 +69,7 @@ export default function StudentSavedOpportunitiesPage() {
         method: "DELETE",
       });
       if (res.ok) {
+        invalidateClientCache("/api/student/saved");
         setSavedItems((prev) => prev.filter((item) => item.opportunity.id !== opportunityId));
       }
     } catch (err) {

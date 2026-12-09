@@ -5,7 +5,6 @@ import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
 import {
   Target,
-  Search,
   Sparkles,
   CheckCircle2,
   AlertCircle,
@@ -17,13 +16,8 @@ import {
   Code2,
   FileText,
   Clock,
-  Building2,
-  MapPin,
-  Briefcase,
-  Bookmark,
   ExternalLink,
   X,
-  ArrowLeftRight,
   MessageSquare,
   Upload,
   Copy,
@@ -33,17 +27,21 @@ import { Badge } from "@/components/ui/badge";
 import { PillButton } from "@/components/ui/pill-button";
 import { Tooltip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import {
+  cachedFetchJson,
+  getCachedJsonSnapshot,
+  invalidateClientCache,
+  prefetchJson,
+  setCachedJsonSnapshot,
+} from "@/lib/client/fastCache";
+import {
+  TargetRoleSwitcher,
+  getLastTargetRoleId,
+  setLastTargetRoleId,
+  type SelectableRoleJob,
+} from "@/components/student/target-role-switcher";
 
-interface SelectableJob {
-  id: string;
-  title: string;
-  org: string;
-  location?: string;
-  workMode?: string;
-  category?: string;
-  matchScore?: number;
-  sourceTab: "recommended" | "saved" | "explore";
-}
+type SelectableJob = SelectableRoleJob;
 
 interface SkillGapActionItem {
   title: string;
@@ -77,6 +75,7 @@ interface SkillGapAnalysis {
     skillsScore: number;
   };
   missingPreferredSkills: string[];
+  resumeDetectedSkills?: string[];
   strengths: string[];
   gaps: string[];
   actionPlan: SkillGapActionItem[];
@@ -112,6 +111,7 @@ interface ResumeAtsAnalysis {
   matchedKeywords: string[];
   missingRequiredKeywords: string[];
   missingPreferredKeywords: string[];
+  sectionsDetected?: Array<{ key: string; label: string; present: boolean }>;
   hygieneChecks: AtsHygieneCheck[];
   summary: string;
   bulletRewrites: Array<{
@@ -134,15 +134,19 @@ function SkillGapContent() {
   const preselectedId = searchParams.get("opportunityId") || "";
 
   const [pickerOpen, setPickerOpen] = React.useState(false);
-  const [activeTab, setActiveTab] = React.useState<"recommended" | "saved" | "explore">("recommended");
-  const [searchQuery, setSearchQuery] = React.useState("");
-  const [jobsLoading, setJobsLoading] = React.useState(true);
+  const [jobsLoading, setJobsLoading] = React.useState(!preselectedId);
   const [recommendedJobs, setRecommendedJobs] = React.useState<SelectableJob[]>([]);
   const [savedJobs, setSavedJobs] = React.useState<SelectableJob[]>([]);
   const [exploreJobs, setExploreJobs] = React.useState<SelectableJob[]>([]);
+  const jobsLoadedRef = React.useRef(false);
 
   const [selectedJobId, setSelectedJobId] = React.useState<string>(preselectedId);
+  const latestJobIdRef = React.useRef<string>(preselectedId);
+  const latestAtsJobIdRef = React.useRef<string>("");
   const [analyzing, setAnalyzing] = React.useState(false);
+  const [enhancingAi, setEnhancingAi] = React.useState(false);
+  const [enhancingAtsAi, setEnhancingAtsAi] = React.useState(false);
+  const [copiedMissingKw, setCopiedMissingKw] = React.useState(false);
   const [analysisError, setAnalysisError] = React.useState<string | null>(null);
   const [analyzedOpp, setAnalyzedOpp] = React.useState<AnalyzedOpportunity | null>(null);
   const [analysis, setAnalysis] = React.useState<SkillGapAnalysis | null>(null);
@@ -188,33 +192,101 @@ function SkillGapContent() {
   const resumeUploadInputRef = React.useRef<HTMLInputElement | null>(null);
   const autoSelectedRef = React.useRef(false);
 
-  const runAtsCheck = React.useCallback(async (opportunityId: string) => {
+  const runAtsCheck = React.useCallback(async (opportunityId: string, forceRefresh = false) => {
     if (!opportunityId) return;
-    setAtsLoading(true);
+    latestAtsJobIdRef.current = opportunityId;
+    const baseUrl = `/api/student/resume-ats?opportunityId=${encodeURIComponent(opportunityId)}`;
+    const fastUrl = `${baseUrl}&mode=fast`;
+    const refreshUrl = forceRefresh ? `${baseUrl}&refresh=1` : baseUrl;
+
+    if (forceRefresh) {
+      invalidateClientCache(baseUrl);
+    }
+
+    const cachedFull = !forceRefresh ? getCachedJsonSnapshot<any>(baseUrl, 10 * 60 * 1000) : null;
+    const cachedFast = !forceRefresh ? getCachedJsonSnapshot<any>(fastUrl, 10 * 60 * 1000) : null;
+    const initialSnap = cachedFull?.success ? cachedFull : cachedFast?.success ? cachedFast : null;
+
+    if (initialSnap?.success) {
+      setAtsOppId(opportunityId);
+      setAtsHasResume(Boolean(initialSnap.hasResume));
+      setAtsResult(initialSnap.ats || null);
+      setAtsLoading(false);
+    } else {
+      setAtsLoading(true);
+    }
+    setEnhancingAtsAi(false);
     setAtsError(null);
 
     try {
-      const res = await fetch(
-        `/api/student/resume-ats?opportunityId=${encodeURIComponent(opportunityId)}`,
-        { cache: "no-store" }
-      );
+      // Phase 1: fast baseline if full Groq version isn't cached yet
+      if (!cachedFull?.success && !forceRefresh) {
+        const fastRes = await cachedFetchJson<any>(fastUrl, {
+          staleTimeMs: 45_000,
+          ttlMs: 10 * 60 * 1000,
+        });
+        if (latestAtsJobIdRef.current !== opportunityId) return;
+        if (fastRes.status === 401) {
+          router.push(`/login?redirect=${encodeURIComponent(`/student/skill-gap?opportunityId=${opportunityId}`)}`);
+          return;
+        }
+        if (fastRes.ok && fastRes.data?.success) {
+          setAtsOppId(opportunityId);
+          setAtsHasResume(Boolean(fastRes.data.hasResume));
+          setAtsResult(fastRes.data.ats || null);
+          setAtsLoading(false);
+
+          if (!fastRes.data.hasResume) {
+            return;
+          }
+          if (fastRes.data.ats?.poweredBy !== "groq") {
+            setEnhancingAtsAi(true);
+          } else {
+            return;
+          }
+        }
+      }
+
+      // Phase 2: full AI ATS bullet rewrites & placement coaching (non-blocking if Phase 1 already painted)
+      const res = await cachedFetchJson<any>(refreshUrl, {
+        staleTimeMs: 60_000,
+        ttlMs: 10 * 60 * 1000,
+        forceRefresh,
+        onRevalidate: (fresh) => {
+          if (fresh?.success && latestAtsJobIdRef.current === opportunityId) {
+            setAtsOppId(opportunityId);
+            setAtsHasResume(Boolean(fresh.hasResume));
+            setAtsResult(fresh.ats || null);
+          }
+        },
+      });
+      if (latestAtsJobIdRef.current !== opportunityId) return;
       if (res.status === 401) {
         router.push(`/login?redirect=${encodeURIComponent(`/student/skill-gap?opportunityId=${opportunityId}`)}`);
         return;
       }
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        setAtsError(data?.error || "Failed to run ATS resume check.");
-        setAtsResult(null);
+      const data = res.data;
+      if (!res.ok || !data?.success) {
+        if (!initialSnap?.success) {
+          setAtsError(data?.error || "Failed to run ATS resume check.");
+          setAtsResult(null);
+        }
         return;
       }
+      setCachedJsonSnapshot(baseUrl, data, 10 * 60 * 1000);
+      setCachedJsonSnapshot(fastUrl, data, 10 * 60 * 1000);
       setAtsOppId(opportunityId);
       setAtsHasResume(Boolean(data.hasResume));
       setAtsResult(data.ats || null);
     } catch {
-      setAtsError("Network error while checking resume ATS fit.");
+      if (!initialSnap?.success) {
+        setAtsError("Network error while checking resume ATS fit.");
+      }
     } finally {
-      setAtsLoading(false);
+      if (latestAtsJobIdRef.current === opportunityId) {
+        setAtsLoading(false);
+        setEnhancingAtsAi(false);
+      }
     }
   }, [router]);
 
@@ -253,9 +325,14 @@ function SkillGapContent() {
         setAtsError(data?.error || "Failed to save resume to your profile.");
         return;
       }
+      invalidateClientCache("/api/profile");
+      invalidateClientCache("/api/student/resume-ats");
+      invalidateClientCache("/api/student/skill-gap");
+      invalidateClientCache("/api/student/recommended");
+      invalidateClientCache("/api/student/interview-prep");
       setAtsHasResume(true);
       if (selectedJobId) {
-        await runAtsCheck(selectedJobId);
+        await runAtsCheck(selectedJobId, true);
       }
     } catch {
       setAtsError("Could not upload resume. Please try again.");
@@ -274,30 +351,125 @@ function SkillGapContent() {
     }
   };
 
+  const handleCopyMissingKeywords = async (keywords: string[]) => {
+    if (!keywords.length) return;
+    try {
+      await navigator.clipboard.writeText(keywords.join(", "));
+      setCopiedMissingKw(true);
+      setTimeout(() => setCopiedMissingKw(false), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
   const runAnalysis = React.useCallback(
-    async (opportunityId: string) => {
-      if (!opportunityId) return;
+    async (
+      opportunityId: string,
+      options?: { preserveFeedback?: boolean; silentLoading?: boolean }
+    ): Promise<boolean> => {
+      if (!opportunityId) return false;
+      latestJobIdRef.current = opportunityId;
       setSelectedJobId(opportunityId);
-      setAnalyzing(true);
+      setLastTargetRoleId(opportunityId);
+
+      const baseUrl = `/api/student/skill-gap?opportunityId=${encodeURIComponent(opportunityId)}`;
+      const fastUrl = `${baseUrl}&mode=fast`;
+      const atsFastUrl = `/api/student/resume-ats?opportunityId=${encodeURIComponent(opportunityId)}&mode=fast`;
+
+      if (options?.silentLoading) {
+        invalidateClientCache(baseUrl);
+      }
+
+      const cachedFull = !options?.silentLoading
+        ? getCachedJsonSnapshot<any>(baseUrl, 10 * 60 * 1000)
+        : null;
+      const cachedFast = !options?.silentLoading
+        ? getCachedJsonSnapshot<any>(fastUrl, 10 * 60 * 1000)
+        : null;
+      const initialSnap = cachedFull?.success ? cachedFull : cachedFast?.success ? cachedFast : null;
+
+      if (initialSnap?.success) {
+        setAnalyzedOpp(initialSnap.opportunity);
+        setAnalysis(initialSnap.analysis);
+        setAnalyzing(false);
+      } else if (!options?.silentLoading) {
+        setAnalyzing(true);
+      }
+      setEnhancingAi(false);
       setAnalysisError(null);
-      setSkillFeedback(null);
+      if (!options?.preserveFeedback) {
+        setSkillFeedback(null);
+      }
+
+      let painted = Boolean(initialSnap?.success);
 
       try {
-        const res = await fetch(
-          `/api/student/skill-gap?opportunityId=${encodeURIComponent(opportunityId)}`,
-          { cache: "no-store" }
-        );
+        // Phase 1: Instant deterministic/enrichment/resume baseline (~50-150ms)
+        if (!cachedFull?.success) {
+          const fastRes = await cachedFetchJson<any>(fastUrl, {
+            staleTimeMs: 30_000,
+            ttlMs: 10 * 60 * 1000,
+            forceRefresh: Boolean(options?.silentLoading),
+          });
+          if (latestJobIdRef.current !== opportunityId) return false;
+          if (fastRes.status === 401) {
+            router.push(`/login?redirect=${encodeURIComponent(`/student/skill-gap?opportunityId=${opportunityId}`)}`);
+            return false;
+          }
+          if (fastRes.ok && fastRes.data?.success) {
+            painted = true;
+            setAnalyzedOpp(fastRes.data.opportunity);
+            setAnalysis(fastRes.data.analysis);
+            setAnalyzing(false);
+            prefetchJson(atsFastUrl, 45_000);
+
+            if (atsOppId && atsOppId !== opportunityId) {
+              setAtsResult(null);
+              setAtsError(null);
+              setAtsHasResume(null);
+            }
+            if (workspaceTab === "resume_ats") {
+              runAtsCheck(opportunityId, Boolean(options?.silentLoading));
+            }
+
+            if (fastRes.data.analysis?.poweredBy === "groq") {
+              setCachedJsonSnapshot(baseUrl, fastRes.data, 10 * 60 * 1000);
+              return true;
+            }
+            setEnhancingAi(true);
+          }
+        } else {
+          prefetchJson(atsFastUrl, 45_000);
+        }
+
+        // Phase 2: Full AI coaching plan refinement (runs non-blocking once Phase 1 has rendered)
+        const res = await cachedFetchJson<any>(baseUrl, {
+          staleTimeMs: 60_000,
+          ttlMs: 10 * 60 * 1000,
+          forceRefresh: Boolean(options?.silentLoading),
+          onRevalidate: (fresh) => {
+            if (fresh?.success && latestJobIdRef.current === opportunityId) {
+              setAnalyzedOpp(fresh.opportunity);
+              setAnalysis(fresh.analysis);
+            }
+          },
+        });
+        if (latestJobIdRef.current !== opportunityId) return false;
         if (res.status === 401) {
           router.push(`/login?redirect=${encodeURIComponent(`/student/skill-gap?opportunityId=${opportunityId}`)}`);
-          return;
+          return false;
         }
-        const data = await res.json();
-        if (!res.ok || !data.success) {
-          setAnalysisError(data?.error || "Failed to run skill gap analysis.");
-          setAnalysis(null);
-          setAnalyzedOpp(null);
-          return;
+        const data = res.data;
+        if (!res.ok || !data?.success) {
+          if (!painted) {
+            setAnalysisError(data?.error || "Failed to run skill gap analysis.");
+            setAnalysis(null);
+            setAnalyzedOpp(null);
+          }
+          return painted;
         }
+        setCachedJsonSnapshot(baseUrl, data, 10 * 60 * 1000);
+        setCachedJsonSnapshot(fastUrl, data, 10 * 60 * 1000);
         setAnalyzedOpp(data.opportunity);
         setAnalysis(data.analysis);
         if (atsOppId && atsOppId !== opportunityId) {
@@ -305,92 +477,154 @@ function SkillGapContent() {
           setAtsError(null);
           setAtsHasResume(null);
         }
-        if (workspaceTab === "resume_ats") {
-          runAtsCheck(opportunityId);
+        if (workspaceTab === "resume_ats" && !painted) {
+          runAtsCheck(opportunityId, Boolean(options?.silentLoading));
         }
+        return true;
       } catch {
-        setAnalysisError("Network error while analyzing skill gap. Please try again.");
+        if (!painted) {
+          setAnalysisError("Network error while analyzing skill gap. Please try again.");
+        }
+        return painted;
       } finally {
-        setAnalyzing(false);
+        if (latestJobIdRef.current === opportunityId) {
+          setAnalyzing(false);
+          setEnhancingAi(false);
+        }
       }
     },
     [router]
   );
 
-  // Load selectable jobs across Recommended, Saved, and Explore
+  // Load selectable jobs across Recommended, Saved, and Explore once so quick-switcher pills
+  // are always ready immediately without waterfall-blocking runAnalysis.
   React.useEffect(() => {
+    if (jobsLoadedRef.current) return;
+
     let mounted = true;
+    const mapRecommended = (d: any): SelectableJob[] =>
+      (d?.items || d?.opportunities || []).map((item: any) => ({
+        id: item.opportunityId || item.id,
+        title: item.title || "Opportunity",
+        org: item.company || item.org || item.employer || "Company",
+        location: item.location,
+        workMode: item.workplaceType || item.workMode,
+        category: item.category,
+        matchScore: typeof item.matchScore === "number" ? item.matchScore : undefined,
+        sourceTab: "recommended" as const,
+      }));
+
+    const warmRec =
+      getCachedJsonSnapshot<any>("/api/student/recommended?limit=24", 10 * 60 * 1000) ||
+      getCachedJsonSnapshot<any>("/api/student/recommended?limit=10", 10 * 60 * 1000);
+    const warmItems = warmRec ? mapRecommended(warmRec) : [];
+    if (warmItems.length > 0) {
+      setRecommendedJobs(warmItems);
+    }
+
+    const rememberedId = !preselectedId ? getLastTargetRoleId() : "";
+    const immediateId = !preselectedId ? rememberedId || warmItems[0]?.id || "" : "";
+    if (immediateId && !autoSelectedRef.current) {
+      autoSelectedRef.current = true;
+      runAnalysis(immediateId);
+    }
+
     const loadJobs = async () => {
       setJobsLoading(true);
-      try {
-        const [recRes, savedRes, expRes] = await Promise.all([
-          fetch("/api/student/recommended?limit=30", { cache: "no-store" }).catch(() => null),
-          fetch("/api/student/saved", { cache: "no-store" }).catch(() => null),
-          fetch("/api/opportunities?page=1&limit=40", { cache: "no-store" }).catch(() => null),
-        ]);
+      let recDone = false;
+      let savedDone = false;
+      let firstRecId = warmItems[0]?.id || "";
+      let firstSavedId = "";
+      let firstExpId = "";
 
-        if (!mounted) return;
-
-        let firstRecId = "";
-        let firstSavedId = "";
-        let firstExpId = "";
-
-        if (recRes && recRes.ok) {
-          const d = await recRes.json();
-          const items: SelectableJob[] = (d.items || d.opportunities || []).map((item: any) => ({
-            id: item.opportunityId || item.id,
-            title: item.title || "Opportunity",
-            org: item.company || item.org || item.employer || "Company",
-            location: item.location,
-            workMode: item.workplaceType || item.workMode,
-            category: item.category,
-            matchScore: typeof item.matchScore === "number" ? item.matchScore : undefined,
-            sourceTab: "recommended" as const,
-          }));
-          setRecommendedJobs(items);
-          if (items[0]?.id) firstRecId = items[0].id;
+      const maybeAutoSelect = () => {
+        if (!mounted || preselectedId || autoSelectedRef.current) return;
+        const candidateId =
+          firstRecId ||
+          (recDone ? firstSavedId : "") ||
+          (recDone && savedDone ? firstExpId : "");
+        if (candidateId) {
+          autoSelectedRef.current = true;
+          runAnalysis(candidateId);
         }
+      };
 
-        if (savedRes && savedRes.ok) {
-          const d = await savedRes.json();
-          const items: SelectableJob[] = (d.saved || [])
-            .map((entry: any) => entry.opportunity)
-            .filter(Boolean)
-            .map((opp: any) => ({
+      const pRec = cachedFetchJson<any>("/api/student/recommended?limit=24", {
+        staleTimeMs: 45_000,
+        ttlMs: 10 * 60 * 1000,
+      })
+        .then((res) => {
+          if (!mounted) return;
+          if (res.ok && res.data) {
+            const items = mapRecommended(res.data);
+            setRecommendedJobs(items);
+            if (items[0]?.id) firstRecId = items[0].id;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          recDone = true;
+          maybeAutoSelect();
+        });
+
+      const pSaved = cachedFetchJson<any>("/api/student/saved", {
+        staleTimeMs: 30_000,
+        ttlMs: 10 * 60 * 1000,
+      })
+        .then((res) => {
+          if (!mounted) return;
+          if (res.ok && res.data) {
+            const items: SelectableJob[] = (res.data.saved || [])
+              .map((entry: any) => entry.opportunity)
+              .filter(Boolean)
+              .map((opp: any) => ({
+                id: opp.id,
+                title: opp.title,
+                org: opp.org || opp.employer || "Company",
+                location: opp.location,
+                workMode: opp.workMode,
+                category: opp.category,
+                sourceTab: "saved" as const,
+              }));
+            setSavedJobs(items);
+            if (items[0]?.id) firstSavedId = items[0].id;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          savedDone = true;
+          maybeAutoSelect();
+        });
+
+      const pExp = cachedFetchJson<any>("/api/opportunities?page=1&limit=20", {
+        staleTimeMs: 45_000,
+        ttlMs: 10 * 60 * 1000,
+      })
+        .then((res) => {
+          if (!mounted) return;
+          if (res.ok && res.data) {
+            const items: SelectableJob[] = (res.data.opportunities || []).map((opp: any) => ({
               id: opp.id,
               title: opp.title,
               org: opp.org || opp.employer || "Company",
               location: opp.location,
               workMode: opp.workMode,
               category: opp.category,
-              sourceTab: "saved" as const,
+              sourceTab: "explore" as const,
             }));
-          setSavedJobs(items);
-          if (items[0]?.id) firstSavedId = items[0].id;
-        }
-
-        if (expRes && expRes.ok) {
-          const d = await expRes.json();
-          const items: SelectableJob[] = (d.opportunities || []).map((opp: any) => ({
-            id: opp.id,
-            title: opp.title,
-            org: opp.org || opp.employer || "Company",
-            location: opp.location,
-            workMode: opp.workMode,
-            category: opp.category,
-            sourceTab: "explore" as const,
-          }));
-          setExploreJobs(items);
-          if (items[0]?.id) firstExpId = items[0].id;
-        }
-
-        // Auto-select top recommended (or saved/explore) role if no opportunityId in URL
-        if (!preselectedId && !autoSelectedRef.current) {
-          const defaultId = firstRecId || firstSavedId || firstExpId;
-          if (defaultId) {
-            autoSelectedRef.current = true;
-            runAnalysis(defaultId);
+            setExploreJobs(items);
+            if (items[0]?.id) firstExpId = items[0].id;
           }
+        })
+        .catch(() => {})
+        .finally(() => {
+          maybeAutoSelect();
+        });
+
+      try {
+        await Promise.allSettled([pRec, pSaved, pExp]);
+        if (mounted) {
+          jobsLoadedRef.current = true;
         }
       } finally {
         if (mounted) setJobsLoading(false);
@@ -426,6 +660,73 @@ function SkillGapContent() {
     setAddingSkill(skillName);
     setSkillFeedback(null);
 
+    const label = category === "non-technical" ? "Non-Technical" : "Technical";
+    const prevAnalysis = analysis;
+
+    // 0ms optimistic update so Missing Core Skills & Fit Score respond immediately
+    if (prevAnalysis?.skillAnalysis) {
+      const lowerTarget = skillName.trim().toLowerCase();
+      const wasPreferred = (prevAnalysis.missingPreferredSkills || []).some(
+        (s) => s.trim().toLowerCase() === lowerTarget
+      );
+      const nextMissingReq = (prevAnalysis.skillAnalysis.missingRequiredSkills || []).filter(
+        (s) => s.trim().toLowerCase() !== lowerTarget
+      );
+      const nextMissingPref = (prevAnalysis.missingPreferredSkills || []).filter(
+        (s) => s.trim().toLowerCase() !== lowerTarget
+      );
+      const nextMatchedReq = wasPreferred
+        ? prevAnalysis.skillAnalysis.matchedRequiredSkills || []
+        : Array.from(new Set([...(prevAnalysis.skillAnalysis.matchedRequiredSkills || []), skillName]));
+      const nextMatchedPref = wasPreferred
+        ? Array.from(new Set([...(prevAnalysis.skillAnalysis.matchedPreferredSkills || []), skillName]))
+        : prevAnalysis.skillAnalysis.matchedPreferredSkills || [];
+      const nextResumeDetected = (prevAnalysis.resumeDetectedSkills || []).filter(
+        (s) => s.trim().toLowerCase() !== lowerTarget
+      );
+
+      const totalReq = nextMatchedReq.length + nextMissingReq.length;
+      const totalPref = nextMatchedPref.length + nextMissingPref.length;
+      const reqRatio = totalReq > 0 ? nextMatchedReq.length / totalReq : 1;
+      const prefBonus = totalPref > 0 ? Math.round((nextMatchedPref.length / totalPref) * 6) : 0;
+      const nextSkillsScore =
+        totalReq > 0 ? Math.min(40, Math.round(reqRatio * 34) + prefBonus) : prevAnalysis.breakdown?.skillsScore ?? 0;
+      const roleScore = prevAnalysis.breakdown?.roleInterestScore ?? 15;
+      const acadScore = prevAnalysis.breakdown?.academicFitScore ?? 0;
+      const prefScore = prevAnalysis.breakdown?.preferencesScore ?? 0;
+      const nextOverall = prevAnalysis.isEligible
+        ? Math.min(100, Math.max(10, nextSkillsScore + roleScore + acadScore + prefScore))
+        : prevAnalysis.overallScore;
+      const nextBand: SkillGapAnalysis["matchBand"] = !prevAnalysis.isEligible
+        ? "INELIGIBLE"
+        : nextOverall >= 75
+        ? "STRONG_MATCH"
+        : nextOverall >= 50
+        ? "MODERATE_MATCH"
+        : "GROWTH_MATCH";
+
+      setAnalysis({
+        ...prevAnalysis,
+        overallScore: nextOverall,
+        matchBand: nextBand,
+        breakdown: {
+          skillsScore: nextSkillsScore,
+          roleInterestScore: roleScore,
+          academicFitScore: acadScore,
+          preferencesScore: prefScore,
+        },
+        skillAnalysis: {
+          matchedRequiredSkills: nextMatchedReq,
+          missingRequiredSkills: nextMissingReq,
+          matchedPreferredSkills: nextMatchedPref,
+          skillsScore: nextSkillsScore,
+        },
+        missingPreferredSkills: nextMissingPref,
+        resumeDetectedSkills: nextResumeDetected,
+      });
+      setSkillFeedback(`Added "${skillName}" to your ${label} skills!`);
+    }
+
     try {
       const res = await fetch("/api/student/skills", {
         method: "POST",
@@ -439,36 +740,37 @@ function SkillGapContent() {
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        const label = category === "non-technical" ? "Non-Technical" : "Technical";
-        setSkillFeedback(`Added "${skillName}" to your ${label} skills. Re-calculating skill gap...`);
-        await runAnalysis(selectedJobId);
+        invalidateClientCache("/api/student/skill-gap");
+        invalidateClientCache("/api/student/resume-ats");
+        invalidateClientCache("/api/student/recommended");
+        invalidateClientCache("/api/student/interview-prep");
+        invalidateClientCache("/api/profile");
+        const refreshed = await runAnalysis(selectedJobId, {
+          preserveFeedback: true,
+          silentLoading: true,
+        });
+        if (refreshed) {
+          setSkillFeedback(
+            `Added "${skillName}" to your ${label} skills and synced your Skill Gap Analysis.`
+          );
+        }
       } else {
+        if (prevAnalysis) setAnalysis(prevAnalysis);
         setSkillFeedback(data?.error || `Could not add "${skillName}".`);
       }
     } catch {
+      if (prevAnalysis) setAnalysis(prevAnalysis);
       setSkillFeedback("Network error while updating your profile skills.");
     } finally {
       setAddingSkill(null);
     }
   };
 
-  const tabJobs =
-    activeTab === "recommended"
-      ? recommendedJobs
-      : activeTab === "saved"
-      ? savedJobs
-      : exploreJobs;
-
-  const filteredJobs = React.useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return tabJobs;
-    return tabJobs.filter(
-      (j) =>
-        j.title.toLowerCase().includes(q) ||
-        j.org.toLowerCase().includes(q) ||
-        (j.location || "").toLowerCase().includes(q)
-    );
-  }, [tabJobs, searchQuery]);
+  const resumeDetectedSkills = analysis?.resumeDetectedSkills || [];
+  const resumeDetectedSet = React.useMemo(
+    () => new Set(resumeDetectedSkills.map((s) => s.toLowerCase())),
+    [resumeDetectedSkills]
+  );
 
   const matchedSkills = Array.from(
     new Set([
@@ -506,14 +808,6 @@ function SkillGapContent() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <PillButton
-            variant="primary"
-            size="sm"
-            onClick={() => setPickerOpen(true)}
-            icon={<ArrowLeftRight className="size-3.5" />}
-          >
-            {analyzedOpp ? "Change Role" : "Select Target Role"}
-          </PillButton>
           {selectedJobId && (
             <Link href={`/student/interview-prep?opportunityId=${encodeURIComponent(selectedJobId)}`}>
               <PillButton variant="secondary" size="sm">
@@ -530,6 +824,26 @@ function SkillGapContent() {
           </Link>
         </div>
       </div>
+
+      {/* Quick Role Switcher Bar + Modal */}
+      <TargetRoleSwitcher
+        selectedJobId={selectedJobId}
+        recommendedJobs={recommendedJobs}
+        savedJobs={savedJobs}
+        exploreJobs={exploreJobs}
+        jobsLoading={jobsLoading}
+        pickerOpen={pickerOpen}
+        onPickerOpenChange={setPickerOpen}
+        onSelectRole={handleSelectRoleFromModal}
+        onPrefetchRole={(id) =>
+          prefetchJson(
+            `/api/student/skill-gap?opportunityId=${encodeURIComponent(id)}&mode=fast`,
+            45_000
+          )
+        }
+        modalTitle="Select Target Role"
+        modalSubtitle="Pick any opportunity from Recommended, Saved, or Explore to analyze your skill gap & ATS fit."
+      />
 
       {/* Full-Width Deep Skill Gap Analysis Workspace */}
       {analyzing || (jobsLoading && !analyzedOpp && !analysisError) ? (
@@ -721,12 +1035,17 @@ function SkillGapContent() {
                           <span className="px-2.5 py-0.5 rounded-full bg-[#FAFAF5] border border-[#DCEAD2] text-[10px] font-medium text-[#173D32]/70">
                             {atsResult.resumeMeta.wordCount} words · {atsResult.resumeMeta.extractor.toUpperCase()}
                           </span>
-                          {atsResult.poweredBy === "groq" && (
+                          {atsResult.poweredBy === "groq" ? (
                             <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#EAF3E2] text-[#173D32] border border-[#C8DDB8] text-[10px] font-semibold">
                               <Sparkles className="size-3 mr-1 text-[#4E8C2B]" />
                               Groq AI Tailoring
                             </span>
-                          )}
+                          ) : enhancingAtsAi ? (
+                            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#FAFAF5] text-[#173D32]/75 border border-[#DCEAD2] text-[10px] font-medium">
+                              <RefreshCw className="size-3 mr-1 animate-spin text-[#4E8C2B]" />
+                              AI tailoring bullet rewrites...
+                            </span>
+                          ) : null}
                         </div>
                         <h2 className="font-heading text-xl sm:text-2xl font-extrabold text-[#173D32]">
                           ATS Resume Fit — {analyzedOpp.title}
@@ -780,7 +1099,7 @@ function SkillGapContent() {
                       <PillButton
                         variant="secondary"
                         size="sm"
-                        onClick={() => runAtsCheck(analyzedOpp.id)}
+                        onClick={() => runAtsCheck(analyzedOpp.id, true)}
                         icon={<RefreshCw className="size-3.5" />}
                       >
                         Re-run Check
@@ -796,6 +1115,28 @@ function SkillGapContent() {
                         <CheckCircle2 className="size-4 text-[#4E8C2B]" />
                         ATS Structure &amp; Hygiene
                       </h3>
+                      {atsResult.sectionsDetected && atsResult.sectionsDetected.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pb-1">
+                          {atsResult.sectionsDetected.map((sec) => (
+                            <span
+                              key={sec.key}
+                              className={cn(
+                                "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border",
+                                sec.present
+                                  ? "bg-[#EAF3E2] text-[#173D32] border-[#C8DDB8]"
+                                  : "bg-[#FAFAF5] text-[#173D32]/60 border-[#DCEAD2]"
+                              )}
+                            >
+                              {sec.present ? (
+                                <CheckCircle2 className="size-3 text-[#4E8C2B]" />
+                              ) : (
+                                <AlertTriangle className="size-3 text-[#173D32]/50" />
+                              )}
+                              {sec.label}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       <div className="space-y-2.5">
                         {atsResult.hygieneChecks.map((check) => (
                           <div
@@ -851,8 +1192,27 @@ function SkillGapContent() {
 
                         {atsResult.missingRequiredKeywords.length > 0 && (
                           <div className="space-y-1.5 pt-2.5 border-t border-[#DCEAD2]">
-                            <div className="text-[11px] font-bold uppercase tracking-wider text-[#173D32]">
-                              Missing Required Keywords ({atsResult.missingRequiredKeywords.length})
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-[11px] font-bold uppercase tracking-wider text-[#173D32]">
+                                Missing Required Keywords ({atsResult.missingRequiredKeywords.length})
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyMissingKeywords(atsResult.missingRequiredKeywords)}
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#4E8C2B] hover:text-[#173D32] cursor-pointer"
+                              >
+                                {copiedMissingKw ? (
+                                  <>
+                                    <Check className="size-3" />
+                                    Copied
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="size-3" />
+                                    Copy List
+                                  </>
+                                )}
+                              </button>
                             </div>
                             <div className="flex flex-wrap gap-1.5">
                               {atsResult.missingRequiredKeywords.map((kw) => (
@@ -1034,12 +1394,17 @@ function SkillGapContent() {
                   <Badge variant="outline" className="text-[11px] font-semibold">
                     {analyzedOpp.org}
                   </Badge>
-                  {analysis.poweredBy === "groq" && (
+                  {analysis.poweredBy === "groq" ? (
                     <Badge className="bg-teal-50 text-teal-800 border border-teal-200 text-[10px]">
                       <Sparkles className="size-3 mr-1" />
                       Groq AI Deep Analysis
                     </Badge>
-                  )}
+                  ) : enhancingAi ? (
+                    <Badge className="bg-[#FAFAF5] text-[#173D32]/75 border border-[#DCEAD2] text-[10px]">
+                      <RefreshCw className="size-3 mr-1 animate-spin text-[#4E8C2B]" />
+                      Refining coaching plan with AI...
+                    </Badge>
+                  ) : null}
                   <Link
                     href={`/opportunities/${analyzedOpp.id}`}
                     className="text-[11px] font-semibold text-primary hover:underline inline-flex items-center gap-1"
@@ -1171,24 +1536,44 @@ function SkillGapContent() {
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {missingRequired.length > 0 ? (
-                  missingRequired.map((s, idx) => (
-                    <Tooltip key={idx} content="Already know this skill? Click to add it to your profile">
-                      <button
-                        type="button"
-                        disabled={addingSkill === s}
-                        onClick={() => setPendingSkillToAdd(s)}
-                        aria-label={`Add ${s} to your profile`}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAFAF5] hover:bg-[#EAF3E2] border border-[#DCEAD2] hover:border-[#A3D977] text-[#173D32] text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  missingRequired.map((s, idx) => {
+                    const inResume = resumeDetectedSet.has(s.toLowerCase());
+                    return (
+                      <Tooltip
+                        key={idx}
+                        content={
+                          inResume
+                            ? "Already found in your resume! Click to confirm in your profile"
+                            : "Already know this skill? Click to add it to your profile"
+                        }
                       >
-                        <span>{s}</span>
-                        {addingSkill === s ? (
-                          <RefreshCw className="size-3 animate-spin text-[#4E8C2B]" />
-                        ) : (
-                          <Plus className="size-3 text-[#4E8C2B]" />
-                        )}
-                      </button>
-                    </Tooltip>
-                  ))
+                        <button
+                          type="button"
+                          disabled={addingSkill === s}
+                          onClick={() => setPendingSkillToAdd(s)}
+                          aria-label={`Add ${s} to your profile`}
+                          className={cn(
+                            "inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[#173D32] text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
+                            inResume
+                              ? "bg-[#EAF3E2] border-[#A3D977] hover:bg-[#DCEAD2]"
+                              : "bg-[#FAFAF5] hover:bg-[#EAF3E2] border-[#DCEAD2] hover:border-[#A3D977]"
+                          )}
+                        >
+                          <span>{s}</span>
+                          {inResume && (
+                            <span className="px-1.5 py-0.2 rounded-full bg-white text-[9px] font-bold text-[#4E8C2B] border border-[#C8DDB8]">
+                              In Resume
+                            </span>
+                          )}
+                          {addingSkill === s ? (
+                            <RefreshCw className="size-3 animate-spin text-[#4E8C2B]" />
+                          ) : (
+                            <Plus className="size-3 text-[#4E8C2B]" />
+                          )}
+                        </button>
+                      </Tooltip>
+                    );
+                  })
                 ) : (
                   <p className="text-xs text-[#173D32]/60">
                     Great — no core required skill gaps detected!
@@ -1404,153 +1789,6 @@ function SkillGapContent() {
         </div>
       )}
 
-      {/* Change Role Modal */}
-      {pickerOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setPickerOpen(false)}
-        >
-          <div
-            className="w-full max-w-2xl bg-card border border-border rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Modal Header */}
-            <div className="p-5 border-b border-border flex items-center justify-between gap-4">
-              <div>
-                <h2 className="font-heading text-lg font-bold text-foreground">
-                  Select Target Role
-                </h2>
-                <p className="text-xs text-muted-foreground">
-                  Pick any opportunity from Recommended, Saved, or Explore to analyze your skill gap.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPickerOpen(false)}
-                aria-label="Close modal"
-                className="size-8 rounded-full flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="size-4" />
-              </button>
-            </div>
-
-            {/* Tabs & Search */}
-            <div className="p-4 border-b border-border space-y-3 bg-slate-50/60">
-              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-200/60 border border-border text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("recommended")}
-                  className={cn(
-                    "py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer",
-                    activeTab === "recommended"
-                      ? "bg-white text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  <Sparkles className="size-3.5" />
-                  <span>Recommended ({recommendedJobs.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("saved")}
-                  className={cn(
-                    "py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer",
-                    activeTab === "saved"
-                      ? "bg-white text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  <Bookmark className="size-3.5" />
-                  <span>Saved ({savedJobs.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("explore")}
-                  className={cn(
-                    "py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer",
-                    activeTab === "explore"
-                      ? "bg-white text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  <Briefcase className="size-3.5" />
-                  <span>Explore ({exploreJobs.length})</span>
-                </button>
-              </div>
-
-              <div className="relative">
-                <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search by job title, company, or location..."
-                  className="w-full pl-10 pr-3 py-2.5 rounded-xl border border-border bg-white text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/40"
-                />
-              </div>
-            </div>
-
-            {/* Modal List */}
-            <div className="p-4 space-y-2 overflow-y-auto flex-1">
-              {jobsLoading ? (
-                <div className="space-y-2.5 animate-pulse">
-                  {[1, 2, 3, 4].map((n) => (
-                    <div key={n} className="h-16 rounded-2xl bg-slate-100 border border-border" />
-                  ))}
-                </div>
-              ) : filteredJobs.length === 0 ? (
-                <div className="p-8 text-center rounded-2xl bg-slate-50 border border-border text-xs text-muted-foreground space-y-1.5">
-                  <p className="font-semibold text-foreground">No matching roles found</p>
-                  <p>Try another tab or clear your search filter.</p>
-                </div>
-              ) : (
-                filteredJobs.map((job) => {
-                  const isSelected = selectedJobId === job.id;
-                  return (
-                    <button
-                      key={job.id}
-                      type="button"
-                      onClick={() => handleSelectRoleFromModal(job.id)}
-                      className={cn(
-                        "w-full text-left p-4 rounded-2xl border transition-all cursor-pointer flex items-center justify-between gap-3",
-                        isSelected
-                          ? "border-primary bg-primary/5 ring-1 ring-primary/30"
-                          : "border-border bg-background hover:border-teal-600/40 hover:bg-slate-50"
-                      )}
-                    >
-                      <div className="space-y-1 min-w-0">
-                        <div className="text-xs sm:text-sm font-bold text-foreground truncate">
-                          {job.title}
-                        </div>
-                        <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
-                          <span className="inline-flex items-center gap-1 truncate">
-                            <Building2 className="size-3 shrink-0" />
-                            {job.org}
-                          </span>
-                          {job.location && (
-                            <span className="inline-flex items-center gap-1 truncate">
-                              <MapPin className="size-3 shrink-0" />
-                              {job.location}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {typeof job.matchScore === "number" && (
-                          <Badge variant="outline" className="text-[10px] bg-teal-50 text-teal-800 border-teal-200">
-                            {job.matchScore}%
-                          </Badge>
-                        )}
-                        <ArrowRight className="size-4 text-muted-foreground" />
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </div>
-      )}
       {/* CHOOSE SKILL CATEGORY MODAL */}
       {pendingSkillToAdd && (
         <div

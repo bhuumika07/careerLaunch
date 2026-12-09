@@ -77,9 +77,22 @@ export async function GET(req: NextRequest) {
       }
     });
 
+    const compactOpportunities = (feedResult.opportunities || []).map((opp) => {
+      const cleanSnippet =
+        opp.summary ||
+        (opp.description
+          ? opp.description.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 320)
+          : "");
+      return {
+        ...opp,
+        description: cleanSnippet,
+        rawDescription: undefined,
+      };
+    });
+
     return NextResponse.json({
       success: true,
-      opportunities: feedResult.opportunities,
+      opportunities: compactOpportunities,
       totalCount: feedResult.totalCount,
       page: feedResult.page,
       limit: feedResult.limit,

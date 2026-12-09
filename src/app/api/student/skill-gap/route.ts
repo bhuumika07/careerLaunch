@@ -4,10 +4,8 @@ import { NextRequest } from "next/server";
 import { requireRole, handleAuthError } from "@/lib/auth/authorization";
 import { matchingService } from "@/lib/services/matching/matchingService";
 import { opportunityQueryService } from "@/lib/services/opportunities/opportunityQueryService";
-import { profileService } from "@/lib/services/student/profileService";
-import { extendedProfileService } from "@/lib/services/student/extendedProfileService";
 import { analyzeSkillGapWithGroq } from "@/lib/services/ai/skillGapAnalyzer";
-import { loadStudentResume, extractTextFromResumePayload } from "@/lib/services/ai/resumeTextExtractor";
+import { loadUnifiedStudentAiBundle } from "@/lib/services/ai/studentAiContextLoader";
 import { OBSERVED_CAREER_ROLES } from "@/lib/services/career-roles/roleCatalogueService";
 import { personalizedJsonResponse } from "@/lib/api/response";
 
@@ -16,6 +14,7 @@ export async function GET(req: NextRequest) {
     const { user } = await requireRole(["student"], req);
     const { searchParams } = new URL(req.url);
     const opportunityId = searchParams.get("opportunityId")?.trim();
+    const mode = searchParams.get("mode")?.trim() === "fast" ? "fast" : "full";
 
     if (!opportunityId) {
       return personalizedJsonResponse(
@@ -24,28 +23,10 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const [opp, profile, skills, projects, experience, interests, preferences, resumePayload] = await Promise.all([
+    const [opp, bundle] = await Promise.all([
       opportunityQueryService.getOpportunityById(opportunityId),
-      profileService.getProfile(user.id).catch(() => null),
-      extendedProfileService.getStudentSkills(user.id).catch(() => []),
-      extendedProfileService.getProjects(user.id).catch(() => []),
-      extendedProfileService.getExperiences(user.id).catch(() => []),
-      extendedProfileService.getCareerInterests(user.id).catch(() => []),
-      extendedProfileService.getPreferences(user.id).catch(() => null),
-      loadStudentResume(user.id).catch(() => null),
+      loadUnifiedStudentAiBundle(user.id, { includeResume: true }),
     ]);
-
-    let resumeText: string | null = null;
-    if (resumePayload) {
-      try {
-        const extracted = await extractTextFromResumePayload(resumePayload);
-        if (extracted.wordCount >= 15 && extracted.text.trim()) {
-          resumeText = extracted.text.trim();
-        }
-      } catch {
-        // Ignore resume extraction failures so skill gap analysis still succeeds
-      }
-    }
 
     if (!opp) {
       return personalizedJsonResponse(
@@ -55,56 +36,15 @@ export async function GET(req: NextRequest) {
     }
 
     const baseMatch = await matchingService.matchOpportunity(user.id, opp, OBSERVED_CAREER_ROLES, {
-      profile,
-      studentSkills: skills,
-      careerInterests: interests,
-      preferences,
+      profile: bundle.profile,
+      studentSkills: bundle.studentSkills,
+      careerInterests: bundle.careerInterests,
+      preferences: bundle.preferences,
     });
-
-    let legacySkills: string[] = [];
-    try {
-      const { readDb } = await import("@/lib/db");
-      const db = readDb();
-      const legacyProfile = (db.studentProfiles || []).find((p) => p.userId === user.id);
-      legacySkills = (legacyProfile?.skills || []).map((s) => s.name).filter(Boolean);
-    } catch {
-      // ignore fallback read error
-    }
-
-    const allSkillNames = Array.from(
-      new Set([
-        ...skills.map((s) => s.name).filter(Boolean),
-        ...legacySkills,
-      ])
-    );
 
     const analysis = await analyzeSkillGapWithGroq(
       baseMatch,
-      {
-        userId: user.id,
-        updatedAt: profile?.updatedAt,
-        college: profile?.college,
-        degree: profile?.degree,
-        branch: profile?.branch,
-        graduationYear: profile?.graduationYear,
-        cgpa: profile?.cgpa,
-        skills: allSkillNames,
-        targetRoles: interests.map((i) => i.targetRole),
-        projects: projects.map((p) => ({
-          title: p.title,
-          technologies: p.technologies || [],
-          description: p.description,
-        })),
-        experience: experience.map((e) => ({
-          title: e.title,
-          company: e.company,
-          description: e.description,
-        })),
-        preferredWorkModes: preferences?.preferredWorkModes || [],
-        preferredLocations: preferences?.preferredLocations || [],
-        resumeText,
-        resumeUpdatedAt: resumePayload?.uploadedAt || null,
-      },
+      bundle.groqContext,
       {
         id: opp.id,
         title: opp.title,
@@ -113,7 +53,14 @@ export async function GET(req: NextRequest) {
         location: opp.location,
         workMode: opp.workMode,
         skills: opp.skills || [],
-      }
+        requiredSkills: Array.isArray(opp.enrichment?.requiredSkills)
+          ? opp.enrichment.requiredSkills
+          : [],
+        preferredSkills: Array.isArray(opp.enrichment?.preferredSkills)
+          ? opp.enrichment.preferredSkills
+          : [],
+      },
+      { mode }
     );
 
     return personalizedJsonResponse({
