@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { NotificationDropdown } from "@/components/notifications/notification-dropdown";
+import { clearClientCache } from "@/lib/client/fastCache";
 import { cn } from "@/lib/utils";
 
 export interface TopbarProps {
@@ -101,6 +102,7 @@ export function Topbar({ title, role, className }: TopbarProps) {
             <DropdownMenuSeparator className="bg-[#DCEAD2] my-1" />
             <DropdownMenuItem
               onClick={async () => {
+                clearClientCache();
                 try {
                   await fetch("/api/auth/logout", { method: "POST" });
                 } catch {}

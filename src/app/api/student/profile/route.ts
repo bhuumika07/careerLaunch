@@ -5,6 +5,8 @@ import type { NextRequest } from "next/server";
 import { requireRole, handleAuthError } from "@/lib/auth/authorization";
 import { profileService, StudentProfileInputSchema } from "@/lib/services/student/profileService";
 import { personalizedJsonResponse } from "@/lib/api/response";
+import { invalidateStudentDataCaches } from "@/lib/cache/serverCache";
+import { invalidateRecommendedCache } from "@/lib/services/matching/matchingService";
 
 /**
  * GET /api/student/profile
@@ -56,6 +58,8 @@ export async function PUT(req: NextRequest) {
     }
 
     const result = await profileService.updateProfile(user.id, validation.data);
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
 
     return personalizedJsonResponse({
       success: true,

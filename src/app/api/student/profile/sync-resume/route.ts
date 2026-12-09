@@ -2,6 +2,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireRole, handleAuthError } from "@/lib/auth-guard";
 import { resumeSyncService } from "@/lib/services/student/resumeSyncService";
+import { invalidateStudentDataCaches } from "@/lib/cache/serverCache";
+import { invalidateRecommendedCache } from "@/lib/services/matching/matchingService";
 import { z } from "zod";
 
 const SyncResumePayloadSchema = z.object({
@@ -44,6 +46,8 @@ export async function POST(req: NextRequest) {
       resumeVersionId: validation.data.resumeVersionId,
       reviews: validation.data.reviews,
     });
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
 
     return NextResponse.json({
       success: true,

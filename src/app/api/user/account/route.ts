@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { prisma, withPrismaRetry } from "@/lib/prisma";
 import { readDb, writeDb } from "@/lib/db";
 import { requireAuth, handleAuthError } from "@/lib/auth-guard";
 import { comparePassword, hashPassword } from "@/lib/auth-utils";
-import { destroySession } from "@/lib/session";
+import { destroySession, invalidateSessionCache } from "@/lib/session";
 
 const updateProfileSchema = z.object({
-  name: z.string().min(2, "Name must be at least 2 characters").optional(),
+  name: z.string().trim().min(2, "Name must be at least 2 characters").optional(),
   avatarUrl: z.string().optional(),
 });
 
@@ -42,11 +43,14 @@ export async function GET(req: NextRequest) {
   }
 }
 
-// PUT: Update name or avatar
+// PUT: Update name, avatar, or password
 export async function PUT(req: NextRequest) {
   try {
     const { user } = await requireAuth(req);
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ success: false, error: "Invalid request payload" }, { status: 400 });
+    }
 
     // Check if changing password
     if (body.currentPassword && body.newPassword) {
@@ -68,13 +72,40 @@ export async function PUT(req: NextRequest) {
         );
       }
 
-      const db = readDb();
-      const dbUser = db.users.find((u) => u.id === user.id);
-      if (!dbUser) return NextResponse.json({ success: false, error: "User not found" }, { status: 404 });
+      const newHash = await hashPassword(result.data.newPassword);
+      let updatedInPrisma = false;
 
-      dbUser.passwordHash = await hashPassword(result.data.newPassword);
-      dbUser.updatedAt = new Date().toISOString();
-      writeDb(db);
+      try {
+        await withPrismaRetry(
+          () =>
+            prisma.user.update({
+              where: { id: user.id },
+              data: { passwordHash: newHash },
+            }),
+          { retries: 1, delayMs: 150 }
+        );
+        updatedInPrisma = true;
+      } catch (err) {
+        console.warn("[user/account] Failed updating password in Prisma:", err);
+      }
+
+      try {
+        const db = readDb();
+        const dbUser = db.users?.find((u) => u.id === user.id);
+        if (dbUser) {
+          dbUser.passwordHash = newHash;
+          dbUser.updatedAt = new Date().toISOString();
+          writeDb(db);
+        } else if (!updatedInPrisma) {
+          return NextResponse.json({ success: false, error: "User not found" }, { status: 404 });
+        }
+      } catch {
+        if (!updatedInPrisma) {
+          return NextResponse.json({ success: false, error: "Failed to update password." }, { status: 500 });
+        }
+      }
+
+      invalidateSessionCache(undefined, user.id);
 
       return NextResponse.json({
         success: true,
@@ -91,26 +122,63 @@ export async function PUT(req: NextRequest) {
       );
     }
 
-    const db = readDb();
-    const dbUser = db.users.find((u) => u.id === user.id);
-    if (!dbUser) return NextResponse.json({ success: false, error: "User not found" }, { status: 404 });
+    let updatedAccount: { id: string; name: string; email: string; role: string; avatarUrl?: string | null } | null = null;
+    try {
+      const updated = await withPrismaRetry(
+        () =>
+          prisma.user.update({
+            where: { id: user.id },
+            data: {
+              ...(result.data.name ? { name: result.data.name } : {}),
+              ...(result.data.avatarUrl !== undefined ? { avatarUrl: result.data.avatarUrl } : {}),
+            },
+            select: { id: true, name: true, email: true, role: true, avatarUrl: true },
+          }),
+        { retries: 1, delayMs: 150 }
+      );
+      updatedAccount = {
+        id: updated.id,
+        name: updated.name || "",
+        email: updated.email,
+        role: updated.role,
+        avatarUrl: updated.avatarUrl,
+      };
+    } catch (err) {
+      console.warn("[user/account] Failed updating profile in Prisma:", err);
+    }
 
-    if (result.data.name) dbUser.name = result.data.name;
-    if (result.data.avatarUrl !== undefined) dbUser.avatarUrl = result.data.avatarUrl;
-    dbUser.updatedAt = new Date().toISOString();
+    try {
+      const db = readDb();
+      const dbUser = db.users?.find((u) => u.id === user.id);
+      if (dbUser) {
+        if (result.data.name) dbUser.name = result.data.name;
+        if (result.data.avatarUrl !== undefined) dbUser.avatarUrl = result.data.avatarUrl;
+        dbUser.updatedAt = new Date().toISOString();
+        writeDb(db);
+        if (!updatedAccount) {
+          updatedAccount = {
+            id: dbUser.id,
+            name: dbUser.name,
+            email: dbUser.email,
+            role: dbUser.role,
+            avatarUrl: dbUser.avatarUrl,
+          };
+        }
+      }
+    } catch {
+      // Ignore file sync error when Prisma updated
+    }
 
-    writeDb(db);
+    if (!updatedAccount) {
+      return NextResponse.json({ success: false, error: "User not found" }, { status: 404 });
+    }
+
+    invalidateSessionCache(undefined, user.id);
 
     return NextResponse.json({
       success: true,
       message: "Account settings saved successfully.",
-      account: {
-        id: dbUser.id,
-        name: dbUser.name,
-        email: dbUser.email,
-        role: dbUser.role,
-        avatarUrl: dbUser.avatarUrl,
-      },
+      account: updatedAccount,
     });
   } catch (error) {
     return handleAuthError(error);
@@ -121,7 +189,7 @@ export async function PUT(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   try {
     const { user } = await requireAuth(req);
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
     const result = deactivateSchema.safeParse(body);
 
     if (!result.success) {
@@ -141,17 +209,36 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const db = readDb();
-    const dbUser = db.users.find((u) => u.id === user.id);
-    if (dbUser) {
-      dbUser.status = "deactivated";
-      dbUser.updatedAt = new Date().toISOString();
+    try {
+      await prisma.$transaction([
+        prisma.user.update({
+          where: { id: user.id },
+          data: { status: "deactivated" },
+        }),
+        prisma.session.deleteMany({
+          where: { userId: user.id },
+        }),
+      ]);
+    } catch (err) {
+      console.warn("[user/account] Failed deactivating user in Prisma:", err);
     }
 
-    // Invalidate sessions
-    db.sessions = db.sessions.filter((s) => s.userId !== user.id);
-    writeDb(db);
+    try {
+      const db = readDb();
+      const dbUser = db.users?.find((u) => u.id === user.id);
+      if (dbUser) {
+        dbUser.status = "deactivated";
+        dbUser.updatedAt = new Date().toISOString();
+      }
+      if (db.sessions) {
+        db.sessions = db.sessions.filter((s) => s.userId !== user.id);
+      }
+      writeDb(db);
+    } catch {
+      // Ignore file fallback failure
+    }
 
+    invalidateSessionCache(undefined, user.id);
     await destroySession();
 
     return NextResponse.json({

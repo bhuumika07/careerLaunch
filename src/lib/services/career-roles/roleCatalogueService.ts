@@ -368,25 +368,62 @@ export class RoleCatalogueService {
    * Retrieves the active career role catalogue.
    */
   async getCatalogue(): Promise<CareerRoleEntity[]> {
-    const prisma = await this.getPrisma();
-    if (prisma?.careerRole) {
-      try {
-        const records = await prisma.careerRole.findMany({
-          where: { isActive: true },
-          orderBy: { canonicalName: "asc" },
-        });
-        if (records.length > 0) return records;
-      } catch (err) {
-        console.warn("[roleCatalogueService] Prisma getCatalogue failed, falling back to observed:", err);
+    const canCache = !this.prisma;
+    const g = globalThis as unknown as {
+      __clRoleCatalogueCache?: { data: CareerRoleEntity[]; expiresAt: number };
+      __clRoleCatalogueInflight?: Promise<CareerRoleEntity[]> | null;
+    };
+
+    if (canCache && g.__clRoleCatalogueCache && g.__clRoleCatalogueCache.expiresAt > Date.now()) {
+      return g.__clRoleCatalogueCache.data;
+    }
+
+    if (canCache && g.__clRoleCatalogueInflight) {
+      return g.__clRoleCatalogueInflight;
+    }
+
+    const load = async (): Promise<CareerRoleEntity[]> => {
+      const prisma = await this.getPrisma();
+      if (prisma?.careerRole) {
+        try {
+          const records = await prisma.careerRole.findMany({
+            where: { isActive: true },
+            orderBy: { canonicalName: "asc" },
+          });
+          if (records.length > 0) return records;
+        } catch (err) {
+          console.warn("[roleCatalogueService] Prisma getCatalogue failed, falling back to observed:", err);
+        }
       }
+
+      const db = readDbStore();
+      if (Array.isArray(db.careerRoles) && db.careerRoles.length > 0) {
+        return db.careerRoles.filter((r: any) => r.isActive !== false);
+      }
+
+      return OBSERVED_CAREER_ROLES;
+    };
+
+    if (!canCache) {
+      return load();
     }
 
-    const db = readDbStore();
-    if (Array.isArray(db.careerRoles) && db.careerRoles.length > 0) {
-      return db.careerRoles.filter((r: any) => r.isActive !== false);
-    }
+    const p = load()
+      .then((res) => {
+        g.__clRoleCatalogueCache = {
+          data: res,
+          expiresAt: Date.now() + 15 * 60 * 1000,
+        };
+        return res;
+      })
+      .finally(() => {
+        if (g.__clRoleCatalogueInflight === p) {
+          g.__clRoleCatalogueInflight = null;
+        }
+      });
 
-    return OBSERVED_CAREER_ROLES;
+    g.__clRoleCatalogueInflight = p;
+    return p;
   }
 
   /**

@@ -3,7 +3,8 @@ export const dynamic = "force-dynamic";
 
 import type { NextRequest } from "next/server";
 import { requireRole, handleAuthError } from "@/lib/auth/authorization";
-import { matchingService } from "@/lib/services/matching/matchingService";
+import { matchingService, invalidateRecommendedCache } from "@/lib/services/matching/matchingService";
+import { invalidateStudentDataCaches } from "@/lib/cache/serverCache";
 import { personalizedJsonResponse } from "@/lib/api/response";
 
 /**
@@ -16,14 +17,22 @@ export async function GET(req: NextRequest) {
     const { user } = await requireRole(["student"], req);
     const { searchParams } = new URL(req.url);
 
+    const refresh = searchParams.get("refresh") === "1";
+    if (refresh) {
+      invalidateStudentDataCaches(user.id);
+      invalidateRecommendedCache(user.id);
+    }
+
     const minScoreStr = searchParams.get("minScore");
     const minScore = minScoreStr ? parseInt(minScoreStr, 10) : undefined;
     const workplaceType = searchParams.get("workplaceType") || undefined;
     const bagFilter = (searchParams.get("bagFilter") || searchParams.get("filter") || undefined) as any;
     const limitStr = searchParams.get("limit");
-    const limit = limitStr ? parseInt(limitStr, 10) : 20;
+    const parsedLimit = limitStr ? parseInt(limitStr, 10) : 30;
+    const limit = !isNaN(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 50) : 30;
     const offsetStr = searchParams.get("offset");
-    const offset = offsetStr ? parseInt(offsetStr, 10) : 0;
+    const parsedOffset = offsetStr ? parseInt(offsetStr, 10) : 0;
+    const offset = !isNaN(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
 
     const feed = await matchingService.getRecommendedFeed(user.id, {
       minScore: !isNaN(minScore as number) ? minScore : undefined,

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import crypto from "crypto";
-import { prisma } from "@/lib/prisma";
+import { prisma, withPrismaRetry } from "@/lib/prisma";
 import { checkRateLimit, recordFailedAttempt } from "@/lib/rate-limit";
 import { getAppBaseUrl, isEmailServiceConfigured, sendAuthEmail } from "@/lib/email/mailer";
 
@@ -11,7 +11,7 @@ const forgotSchema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
     const result = forgotSchema.safeParse(body);
 
     if (!result.success) {
@@ -37,9 +37,13 @@ export async function POST(req: NextRequest) {
     }
     recordFailedAttempt(rateKey);
 
-    const user = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
-    });
+    const user = await withPrismaRetry(
+      () =>
+        prisma.user.findUnique({
+          where: { email: normalizedEmail },
+        }),
+      { retries: 1, delayMs: 150 }
+    );
 
     const genericMessage =
       "If an account matches that email, a password reset link has been sent to your inbox.";
@@ -65,7 +69,7 @@ export async function POST(req: NextRequest) {
 
     await prisma.verificationToken.create({
       data: {
-        id: `pr_${Date.now()}`,
+        id: `pr_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
         token: resetToken,
         userId: user.id,
         email: user.email,
@@ -78,7 +82,7 @@ export async function POST(req: NextRequest) {
     const resetPath = `/reset-password?token=${resetToken}`;
     const resetUrl = `${getAppBaseUrl(req)}${resetPath}`;
 
-    await sendAuthEmail({
+    const emailResult = await sendAuthEmail({
       to: user.email,
       subject: "Reset your CareerLaunch password",
       text: `You requested a password reset for CareerLaunch.\n\nClick the link below to set a new password (valid for 1 hour):\n${resetUrl}\n\nIf you did not request this, you can safely ignore this email.`,
@@ -90,12 +94,24 @@ export async function POST(req: NextRequest) {
       </div>`,
     });
 
-    // Only expose the raw reset link in local dev when no email service is configured
-    const allowDevLink = process.env.NODE_ENV !== "production" && !isEmailServiceConfigured();
+    if (isEmailServiceConfigured() && !emailResult.sent && process.env.NODE_ENV === "production") {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Unable to send password reset email right now. Please try again shortly.",
+        },
+        { status: 502 }
+      );
+    }
+
+    // Only expose the raw reset link in local dev when email wasn't delivered
+    const allowDevLink = process.env.NODE_ENV !== "production" && !emailResult.sent;
 
     return NextResponse.json({
       success: true,
-      message: genericMessage,
+      message: emailResult.sent
+        ? genericMessage
+        : "Email service unavailable locally — use the development reset link below.",
       ...(allowDevLink ? { resetLink: resetPath } : {}),
     });
   } catch (error) {

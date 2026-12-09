@@ -8,6 +8,8 @@ import {
   StudentProjectInputSchema,
 } from "@/lib/services/student/extendedProfileService";
 import { personalizedJsonResponse } from "@/lib/api/response";
+import { invalidateStudentDataCaches } from "@/lib/cache/serverCache";
+import { invalidateRecommendedCache } from "@/lib/services/matching/matchingService";
 
 export async function GET(req: NextRequest) {
   try {
@@ -33,6 +35,8 @@ export async function POST(req: NextRequest) {
     }
 
     const project = await extendedProfileService.addOrUpdateProject(user.id, validation.data);
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
     return personalizedJsonResponse({ success: true, project });
   } catch (error) {
     return handleAuthError(error);
@@ -66,6 +70,8 @@ export async function DELETE(req: NextRequest) {
     }
 
     await extendedProfileService.deleteProject(user.id, projectId);
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
 
     return personalizedJsonResponse({
       success: true,

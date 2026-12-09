@@ -27,6 +27,7 @@ import {
   Save,
 } from "lucide-react";
 import { PillButton } from "@/components/ui/pill-button";
+import { cachedFetchJson, getCachedJsonSnapshot, invalidateClientCache } from "@/lib/client/fastCache";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -152,8 +153,11 @@ const STAGE_OPTIONS: { value: ApplicationLifecycleStatus; label: string }[] = [
 ];
 
 export default function StudentApplicationsPage() {
-  const [applications, setApplications] = React.useState<HydratedApplication[]>([]);
-  const [loading, setLoading] = React.useState(true);
+  const initialApps = getCachedJsonSnapshot<any>("/api/student/applications");
+  const [applications, setApplications] = React.useState<HydratedApplication[]>(
+    initialApps?.applications || []
+  );
+  const [loading, setLoading] = React.useState(!initialApps);
   const [viewMode, setViewMode] = React.useState<"board" | "table">("board");
   const [searchQuery, setSearchQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<string>("ALL");
@@ -183,11 +187,17 @@ export default function StudentApplicationsPage() {
   const [withdrawError, setWithdrawError] = React.useState<string | null>(null);
 
   const fetchApplications = React.useCallback(async () => {
-    setLoading(true);
+    const snap = getCachedJsonSnapshot<any>("/api/student/applications");
+    if (!snap) setLoading(true);
     try {
-      const res = await fetch("/api/student/applications", { cache: "no-store" });
-      const data = await res.json();
-      if (data.success) {
+      const res = await cachedFetchJson<any>("/api/student/applications", {
+        staleTimeMs: 25_000,
+        onRevalidate: (fresh) => {
+          if (fresh?.success) setApplications(fresh.applications || []);
+        },
+      });
+      const data = res.data;
+      if (data?.success) {
         setApplications(data.applications || []);
       }
     } catch {
@@ -219,6 +229,7 @@ export default function StudentApplicationsPage() {
       });
       const data = await res.json();
       if (res.ok && data.success) {
+        invalidateClientCache("/api/student/applications");
         const updated = data.application;
         setApplications((prev) =>
           prev.map((a) => (a.id === appId ? { ...a, ...updated } : a))
@@ -254,6 +265,7 @@ export default function StudentApplicationsPage() {
       });
       const data = await res.json();
       if (res.ok && data.success) {
+        invalidateClientCache("/api/student/applications");
         const updated = data.application;
         setApplications((prev) =>
           prev.map((a) => (a.id === selectedApp.id ? { ...a, ...updated } : a))
@@ -292,6 +304,7 @@ export default function StudentApplicationsPage() {
       });
       const data = await res.json();
       if (res.ok && data.success && data.application) {
+        invalidateClientCache("/api/student/applications");
         setApplications((prev) => [data.application, ...prev]);
         setShowLogModal(false);
         setExtTitle("");
@@ -332,6 +345,7 @@ export default function StudentApplicationsPage() {
       }
 
       const updated = data.application;
+      invalidateClientCache("/api/student/applications");
       setApplications((prev) =>
         prev.map((a) => (a.id === withdrawModalApp.id ? { ...a, ...updated } : a))
       );

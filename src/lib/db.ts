@@ -827,9 +827,17 @@ function ensureDbFile(): void {
   }
 }
 
+let cachedDb: DatabaseSchema | null = null;
+let cachedDbMtimeMs = 0;
+
 export function readDb(): DatabaseSchema {
   ensureDbFile();
   try {
+    const stat = fs.statSync(DB_FILE);
+    if (cachedDb && cachedDbMtimeMs === stat.mtimeMs) {
+      return cachedDb;
+    }
+
     const data = fs.readFileSync(DB_FILE, "utf-8");
     const parsed = JSON.parse(data) as DatabaseSchema;
 
@@ -873,6 +881,9 @@ export function readDb(): DatabaseSchema {
     }
     if (needsWrite) {
       writeDb(parsed);
+    } else {
+      cachedDb = parsed;
+      cachedDbMtimeMs = stat.mtimeMs;
     }
 
     return parsed;
@@ -916,5 +927,12 @@ export function writeDb(data: DatabaseSchema): void {
       console.error("Failed to write database file:", fallbackError);
       throw fallbackError;
     }
+  }
+  try {
+    cachedDb = data;
+    cachedDbMtimeMs = fs.statSync(DB_FILE).mtimeMs;
+  } catch {
+    cachedDb = null;
+    cachedDbMtimeMs = 0;
   }
 }

@@ -21,6 +21,7 @@ import {
   UserCheck,
 } from "lucide-react";
 import { PillButton } from "@/components/ui/pill-button";
+import { cachedFetchJson, getCachedJsonSnapshot, prefetchJson } from "@/lib/client/fastCache";
 import { cn } from "@/lib/utils";
 
 interface DashboardMetrics {
@@ -89,125 +90,131 @@ export default function StudentDashboardPage() {
   const [topMatches, setTopMatches] = React.useState<TopRecommendation[]>([]);
   const [recentApplications, setRecentApplications] = React.useState<any[]>([]);
   const [savedPreview, setSavedPreview] = React.useState<SavedPreviewItem[]>([]);
-  const [loading, setLoading] = React.useState(true);
+  const hasInitialCache = Boolean(
+    getCachedJsonSnapshot("/api/student/applications") &&
+      getCachedJsonSnapshot("/api/profile/student?summary=1") &&
+      getCachedJsonSnapshot("/api/student/saved")
+  );
+  const [loading, setLoading] = React.useState(!hasInitialCache);
+  const [recLoading, setRecLoading] = React.useState(
+    !getCachedJsonSnapshot("/api/student/recommended?limit=10")
+  );
 
   React.useEffect(() => {
     let mounted = true;
-    async function loadDashboardData() {
+
+    const applyCoreData = (appsVal: any, profileVal: any, savedVal: any) => {
+      if (!mounted) return;
+      const apps = appsVal?.success ? appsVal.applications || [] : [];
+      const userObj = profileVal?.success ? profileVal.user || null : null;
+      const profile = profileVal?.success ? profileVal.profile || null : null;
+
+      const profileSkills: any[] = profile?.skills || [];
+      const topSkillNames = profileSkills
+        .map((s: any) => (typeof s === "string" ? s : s?.name))
+        .filter((n: unknown): n is string => typeof n === "string" && n.trim().length > 0)
+        .slice(0, 3);
+
+      const saved = savedVal?.success ? savedVal.saved || [] : [];
+
+      const activeApps = apps.filter((a: any) => {
+        const s = (a.status || "").toUpperCase();
+        return s !== "WITHDRAWN" && s !== "REJECTED";
+      });
+      const interviewingCount = apps.filter((a: any) =>
+        /INTERVIEW|SHORTLIST/i.test(a.status || "")
+      ).length;
+      const offerCount = apps.filter((a: any) =>
+        /OFFER|SELECTED|ACCEPTED/i.test(a.status || "")
+      ).length;
+
+      const fullName =
+        typeof userObj?.name === "string" && userObj.name.trim()
+          ? userObj.name.trim()
+          : typeof profile?.name === "string"
+          ? profile.name.trim()
+          : "";
+      const firstName = fullName ? fullName.split(/\s+/)[0] : "";
+      const subtitleParts = [
+        profile?.degree,
+        profile?.branch,
+        profile?.graduationYear ? `Class of ${profile.graduationYear}` : "",
+      ].filter(Boolean);
+
+      const hasSkills = profileSkills.length > 0;
+      const hasResume = Boolean(profile?.resume?.fileName);
+      const hasProjects = Array.isArray(profile?.projects) && profile.projects.length > 0;
+      const hasTargetRoles =
+        (Array.isArray(profile?.targetRoles) && profile.targetRoles.length > 0) ||
+        (Array.isArray(profile?.careerInterests) && profile.careerInterests.length > 0);
+
+      const readinessItems: ReadinessItem[] = [
+        { id: "skills", label: "Skills Added", done: hasSkills, href: "/student/profile" },
+        { id: "resume", label: "Resume Uploaded", done: hasResume, href: "/student/profile" },
+        { id: "projects", label: "Projects Added", done: hasProjects, href: "/student/profile" },
+        { id: "roles", label: "Target Roles Set", done: hasTargetRoles, href: "/student/profile" },
+      ];
+      const doneCount = readinessItems.filter((item) => item.done).length;
+      const readinessPercent = Math.round((doneCount / readinessItems.length) * 100);
+
+      setProfileSummary({
+        firstName,
+        subtitle: subtitleParts.join(" · "),
+        resumeFileName: profile?.resume?.fileName || null,
+        readinessItems,
+        readinessPercent,
+      });
+
+      setMetrics((prev) => ({
+        ...prev,
+        activeApplicationsCount: activeApps.length,
+        totalApplicationsCount: apps.length,
+        interviewingCount,
+        offerCount,
+        totalSkillsCount: profileSkills.length,
+        topSkillNames,
+        savedCount: saved.length,
+      }));
+
+      setRecentApplications(apps.slice(0, 3));
+      setSavedPreview(
+        saved.slice(0, 3).map((item: any) => ({
+          id: String(item.id || item.opportunityId || Math.random()),
+          opportunityId: String(item.opportunityId || item.opportunity?.id || item.id),
+          title: item.opportunity?.title || item.title || "Saved Opportunity",
+          org: item.opportunity?.org || item.opportunity?.employer || item.org || "Company",
+          deadline: item.opportunity?.deadline || item.deadline || null,
+        }))
+      );
+    };
+
+    // Hydrate synchronously if already cached across route switches
+    const snapApps = getCachedJsonSnapshot("/api/student/applications");
+    const snapProf = getCachedJsonSnapshot("/api/profile/student?summary=1");
+    const snapSaved = getCachedJsonSnapshot("/api/student/saved");
+    if (snapApps && snapProf && snapSaved) {
+      applyCoreData(snapApps, snapProf, snapSaved);
+      setLoading(false);
+    }
+
+    const snapRec = getCachedJsonSnapshot("/api/student/recommended?limit=10");
+    if (snapRec?.success) {
+      const recItems = snapRec.items || snapRec.matches || [];
+      const recTotal = snapRec.totalCount ?? recItems.length;
+      setTopMatches(recItems.slice(0, 3));
+      setMetrics((prev) => ({ ...prev, recommendedCount: recTotal }));
+      setRecLoading(false);
+    }
+
+    async function loadFastDashboardData() {
       try {
-        const [appsRes, profileRes, recRes, savedRes] = await Promise.allSettled([
-          fetch("/api/student/applications", { cache: "no-store" }).then((r) => r.json()),
-          fetch("/api/profile/student", { cache: "no-store" }).then((r) => r.json()),
-          fetch("/api/student/recommended?limit=10", { cache: "no-store" }).then((r) => r.json()),
-          fetch("/api/student/saved", { cache: "no-store" }).then((r) => r.json()),
+        const [appsRes, profileRes, savedRes] = await Promise.all([
+          cachedFetchJson("/api/student/applications", { staleTimeMs: 25_000 }),
+          cachedFetchJson("/api/profile/student?summary=1", { staleTimeMs: 25_000 }),
+          cachedFetchJson("/api/student/saved", { staleTimeMs: 25_000 }),
         ]);
 
-        if (!mounted) return;
-
-        const apps =
-          appsRes.status === "fulfilled" && appsRes.value.success
-            ? appsRes.value.applications || []
-            : [];
-
-        const userObj =
-          profileRes.status === "fulfilled" && profileRes.value.success
-            ? profileRes.value.user || null
-            : null;
-        const profile =
-          profileRes.status === "fulfilled" && profileRes.value.success
-            ? profileRes.value.profile || null
-            : null;
-
-        const profileSkills: any[] = profile?.skills || [];
-        const topSkillNames = profileSkills
-          .map((s: any) => (typeof s === "string" ? s : s?.name))
-          .filter((n: unknown): n is string => typeof n === "string" && n.trim().length > 0)
-          .slice(0, 3);
-
-        const recItems =
-          recRes.status === "fulfilled" && recRes.value.success
-            ? recRes.value.items || recRes.value.matches || []
-            : [];
-        const recTotal =
-          recRes.status === "fulfilled" && recRes.value.success
-            ? recRes.value.totalCount ?? recItems.length
-            : 0;
-
-        const saved =
-          savedRes.status === "fulfilled" && savedRes.value.success
-            ? savedRes.value.saved || []
-            : [];
-
-        const activeApps = apps.filter((a: any) => {
-          const s = (a.status || "").toUpperCase();
-          return s !== "WITHDRAWN" && s !== "REJECTED";
-        });
-        const interviewingCount = apps.filter((a: any) =>
-          /INTERVIEW|SHORTLIST/i.test(a.status || "")
-        ).length;
-        const offerCount = apps.filter((a: any) =>
-          /OFFER|SELECTED|ACCEPTED/i.test(a.status || "")
-        ).length;
-
-        const fullName =
-          typeof userObj?.name === "string" && userObj.name.trim()
-            ? userObj.name.trim()
-            : typeof profile?.name === "string"
-            ? profile.name.trim()
-            : "";
-        const firstName = fullName ? fullName.split(/\s+/)[0] : "";
-        const subtitleParts = [
-          profile?.degree,
-          profile?.branch,
-          profile?.graduationYear ? `Class of ${profile.graduationYear}` : "",
-        ].filter(Boolean);
-
-        const hasSkills = profileSkills.length > 0;
-        const hasResume = Boolean(profile?.resume?.fileName);
-        const hasProjects = Array.isArray(profile?.projects) && profile.projects.length > 0;
-        const hasTargetRoles =
-          (Array.isArray(profile?.targetRoles) && profile.targetRoles.length > 0) ||
-          (Array.isArray(profile?.careerInterests) && profile.careerInterests.length > 0);
-
-        const readinessItems: ReadinessItem[] = [
-          { id: "skills", label: "Skills Added", done: hasSkills, href: "/student/profile" },
-          { id: "resume", label: "Resume Uploaded", done: hasResume, href: "/student/profile" },
-          { id: "projects", label: "Projects Added", done: hasProjects, href: "/student/profile" },
-          { id: "roles", label: "Target Roles Set", done: hasTargetRoles, href: "/student/profile" },
-        ];
-        const doneCount = readinessItems.filter((item) => item.done).length;
-        const readinessPercent = Math.round((doneCount / readinessItems.length) * 100);
-
-        setProfileSummary({
-          firstName,
-          subtitle: subtitleParts.join(" · "),
-          resumeFileName: profile?.resume?.fileName || null,
-          readinessItems,
-          readinessPercent,
-        });
-
-        setMetrics({
-          activeApplicationsCount: activeApps.length,
-          totalApplicationsCount: apps.length,
-          interviewingCount,
-          offerCount,
-          totalSkillsCount: profileSkills.length,
-          topSkillNames,
-          recommendedCount: recTotal,
-          savedCount: saved.length,
-        });
-
-        setTopMatches(recItems.slice(0, 3));
-        setRecentApplications(apps.slice(0, 3));
-        setSavedPreview(
-          saved.slice(0, 3).map((item: any) => ({
-            id: String(item.id || item.opportunityId || Math.random()),
-            opportunityId: String(item.opportunityId || item.opportunity?.id || item.id),
-            title: item.opportunity?.title || item.title || "Saved Opportunity",
-            org: item.opportunity?.org || item.opportunity?.employer || item.org || "Company",
-            deadline: item.opportunity?.deadline || item.deadline || null,
-          }))
-        );
+        applyCoreData(appsRes.data, profileRes.data, savedRes.data);
       } catch (err) {
         console.error("Failed loading student dashboard data:", err);
       } finally {
@@ -215,9 +222,46 @@ export default function StudentDashboardPage() {
       }
     }
 
-    loadDashboardData();
+    async function loadRecommendations() {
+      try {
+        const res = await cachedFetchJson("/api/student/recommended?limit=10", {
+          staleTimeMs: 30_000,
+          onRevalidate: (fresh) => {
+            if (!mounted || !fresh?.success) return;
+            const recItems = fresh.items || fresh.matches || [];
+            const recTotal = fresh.totalCount ?? recItems.length;
+            setTopMatches(recItems.slice(0, 3));
+            setMetrics((prev) => ({ ...prev, recommendedCount: recTotal }));
+          },
+        });
+        if (!mounted) return;
+        const data = res.data;
+        if (data?.success) {
+          const recItems = data.items || data.matches || [];
+          const recTotal = data.totalCount ?? recItems.length;
+          setTopMatches(recItems.slice(0, 3));
+          setMetrics((prev) => ({ ...prev, recommendedCount: recTotal }));
+        }
+      } catch {
+        // ignore recommendations failure on dashboard
+      } finally {
+        if (mounted) setRecLoading(false);
+      }
+    }
+
+    loadFastDashboardData();
+    loadRecommendations();
+
+    // Gently prefetch Explore Opportunities in the background after initial load
+    const idleTimer = setTimeout(() => {
+      if (mounted) {
+        prefetchJson("/api/opportunities?page=1&limit=20", 60_000);
+      }
+    }, 600);
+
     return () => {
       mounted = false;
+      clearTimeout(idleTimer);
     };
   }, []);
 
@@ -453,7 +497,13 @@ export default function StudentDashboardPage() {
             </Link>
           </div>
 
-          {topMatches.length === 0 ? (
+          {recLoading ? (
+            <div className="space-y-3 animate-pulse">
+              {[1, 2, 3].map((n) => (
+                <div key={n} className="h-32 rounded-2xl bg-white border border-[#DCEAD2]" />
+              ))}
+            </div>
+          ) : topMatches.length === 0 ? (
             <div className="p-8 rounded-3xl bg-card border border-border text-center space-y-3 shadow-xs">
               <Sparkles className="size-8 text-muted-foreground/60 mx-auto" />
               <h4 className="font-heading font-bold text-foreground text-sm">

@@ -52,9 +52,27 @@ import {
   AchievementItem,
 } from "@/lib/db";
 import { cn } from "@/lib/utils";
+import {
+  cachedFetchJson,
+  getCachedJsonSnapshot,
+  invalidateClientCache,
+  setCachedJsonSnapshot,
+} from "@/lib/client/fastCache";
+
+interface ProfileApiResponse {
+  success?: boolean;
+  user?: { id: string; name: string; email: string; avatarUrl?: string };
+  profile?: StudentProfile;
+}
+
+const PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;
 
 export default function StudentProfilePage() {
-  const [loading, setLoading] = React.useState(true);
+  const initialProfileSnap = React.useMemo(
+    () => getCachedJsonSnapshot<ProfileApiResponse>("/api/profile/student", PROFILE_CACHE_TTL_MS),
+    []
+  );
+  const [loading, setLoading] = React.useState(!initialProfileSnap?.profile);
   const [saving, setSaving] = React.useState(false);
   const [uploadingResume, setUploadingResume] = React.useState(false);
   const [syncingResume, setSyncingResume] = React.useState(false);
@@ -64,14 +82,19 @@ export default function StudentProfilePage() {
   const resumeInputRef = React.useRef<HTMLInputElement | null>(null);
   const [feedback, setFeedback] = React.useState<{ text: string; type: "success" | "error" } | null>(null);
 
-  const [user, setUser] = React.useState<{ id: string; name: string; email: string; avatarUrl?: string } | null>(null);
-  const [profile, setProfile] = React.useState<StudentProfile | null>(null);
+  const [user, setUser] = React.useState<{ id: string; name: string; email: string; avatarUrl?: string } | null>(
+    initialProfileSnap?.user ?? null
+  );
+  const [profile, setProfile] = React.useState<StudentProfile | null>(
+    initialProfileSnap?.profile ?? null
+  );
 
   // New skill input state & inline editing
   const [newSkillName, setNewSkillName] = React.useState("");
   const [newSkillCategory, setNewSkillCategory] = React.useState<"technical" | "non-technical">("technical");
   const [editingSkillId, setEditingSkillId] = React.useState<string | null>(null);
   const [editingSkillName, setEditingSkillName] = React.useState("");
+  const [editingSkillCategory, setEditingSkillCategory] = React.useState<"technical" | "non-technical">("technical");
 
   // New experience input state
   const [newExpRole, setNewExpRole] = React.useState("");
@@ -99,18 +122,48 @@ export default function StudentProfilePage() {
   const [newCertIssuer, setNewCertIssuer] = React.useState("");
   const [newCertLink, setNewCertLink] = React.useState("");
 
+  const syncCachedProfile = React.useCallback(
+    (updatedProfile: StudentProfile) => {
+      invalidateClientCache("/api/profile");
+      if (user) {
+        setCachedJsonSnapshot(
+          "/api/profile/student",
+          { success: true, user, profile: updatedProfile },
+          PROFILE_CACHE_TTL_MS
+        );
+      }
+      invalidateClientCache("/api/student/recommended");
+      invalidateClientCache("/api/student/skill-gap");
+      invalidateClientCache("/api/student/resume-ats");
+      invalidateClientCache("/api/student/interview-prep");
+    },
+    [user]
+  );
+
   React.useEffect(() => {
     let mounted = true;
     const fetchProfile = async () => {
       try {
-        const res = await fetch("/api/profile/student", { cache: "no-store" });
-        const data = await res.json();
-        if (mounted && res.ok && data.success) {
-          setUser(data.user);
-          setProfile(data.profile);
+        const res = await cachedFetchJson<ProfileApiResponse>("/api/profile/student", {
+          staleTimeMs: 30_000,
+          ttlMs: PROFILE_CACHE_TTL_MS,
+          onRevalidate: (fresh) => {
+            if (mounted && fresh?.success) {
+              if (fresh.user) setUser(fresh.user);
+              if (fresh.profile) setProfile(fresh.profile);
+            }
+          },
+        });
+        if (mounted && res.ok && res.data?.success) {
+          if (res.data.user) setUser(res.data.user);
+          if (res.data.profile) setProfile(res.data.profile);
+        } else if (mounted && !initialProfileSnap?.profile) {
+          setFeedback({ text: "Failed to load student profile.", type: "error" });
         }
       } catch {
-        if (mounted) setFeedback({ text: "Failed to load student profile.", type: "error" });
+        if (mounted && !initialProfileSnap?.profile) {
+          setFeedback({ text: "Failed to load student profile.", type: "error" });
+        }
       } finally {
         if (mounted) setLoading(false);
       }
@@ -119,7 +172,7 @@ export default function StudentProfilePage() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [initialProfileSnap]);
 
   // Compute profile completion percentage and missing items
   const completionDetails = React.useMemo(() => {
@@ -157,39 +210,97 @@ export default function StudentProfilePage() {
 
   const handleSaveProfile = async () => {
     if (!profile) return;
+
+    // Commit any open inline skill rename before saving so edits are never lost
+    let nextProfile = profile;
+    if (editingSkillId && editingSkillName.trim()) {
+      const updatedSkills = profile.skills.map((s) =>
+        s.id === editingSkillId
+          ? { ...s, name: editingSkillName.trim(), category: editingSkillCategory }
+          : s
+      );
+      nextProfile = { ...profile, skills: updatedSkills };
+      setProfile(nextProfile);
+    }
+    setEditingSkillId(null);
+    setEditingSkillName("");
+
     setSaving(true);
     setFeedback(null);
+
+    // Scope PUT payload strictly to the section being saved so unrelated tables aren't wiped & rewritten
+    const payloadBySection: Record<string, Record<string, unknown>> = {
+      basic: {
+        name: user?.name,
+        phone: nextProfile.phone,
+        bio: nextProfile.bio,
+        location: nextProfile.location,
+        avatarUrl: nextProfile.avatarUrl,
+      },
+      academic: {
+        institution: nextProfile.institution,
+        department: nextProfile.department,
+        degree: nextProfile.degree,
+        graduationYear: nextProfile.graduationYear,
+        cgpa: nextProfile.cgpa,
+      },
+      coding: {
+        portfolioUrl: nextProfile.portfolioUrl,
+        githubUrl: nextProfile.githubUrl,
+        leetcodeUrl: nextProfile.leetcodeUrl,
+        linkedinUrl: nextProfile.linkedinUrl,
+      },
+      skills: {
+        skills: nextProfile.skills,
+      },
+      projects: {
+        projects: nextProfile.projects,
+      },
+      experience: {
+        experience: nextProfile.experience,
+      },
+      certifications: {
+        certifications: nextProfile.certifications,
+        achievements: nextProfile.achievements,
+      },
+    };
+
+    const requestBody =
+      editingSection && payloadBySection[editingSection]
+        ? payloadBySection[editingSection]
+        : {
+            name: user?.name,
+            phone: nextProfile.phone,
+            bio: nextProfile.bio,
+            location: nextProfile.location,
+            institution: nextProfile.institution,
+            department: nextProfile.department,
+            degree: nextProfile.degree,
+            graduationYear: nextProfile.graduationYear,
+            cgpa: nextProfile.cgpa,
+            avatarUrl: nextProfile.avatarUrl,
+            portfolioUrl: nextProfile.portfolioUrl,
+            githubUrl: nextProfile.githubUrl,
+            leetcodeUrl: nextProfile.leetcodeUrl,
+            linkedinUrl: nextProfile.linkedinUrl,
+            skills: nextProfile.skills,
+            projects: nextProfile.projects,
+            experience: nextProfile.experience,
+            certifications: nextProfile.certifications,
+            achievements: nextProfile.achievements,
+          };
 
     try {
       const res = await fetch("/api/profile/student", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: user?.name,
-          phone: profile.phone,
-          bio: profile.bio,
-          location: profile.location,
-          institution: profile.institution,
-          department: profile.department,
-          degree: profile.degree,
-          graduationYear: profile.graduationYear,
-          cgpa: profile.cgpa,
-          avatarUrl: profile.avatarUrl,
-          portfolioUrl: profile.portfolioUrl,
-          githubUrl: profile.githubUrl,
-          leetcodeUrl: profile.leetcodeUrl,
-          linkedinUrl: profile.linkedinUrl,
-          skills: profile.skills,
-          projects: profile.projects,
-          experience: profile.experience,
-          certifications: profile.certifications,
-          achievements: profile.achievements,
-        }),
+        body: JSON.stringify(requestBody),
       });
 
       const data = await res.json();
       if (res.ok && data.success) {
         setProfile(data.profile);
+        syncCachedProfile(data.profile);
         setEditingSection(null);
         setFeedback({ text: "Profile updated successfully!", type: "success" });
       } else {
@@ -211,7 +322,11 @@ export default function StudentProfilePage() {
           variant="secondary"
           size="sm"
           disabled={saving}
-          onClick={() => setEditingSection(null)}
+          onClick={() => {
+            setEditingSection(null);
+            setEditingSkillId(null);
+            setEditingSkillName("");
+          }}
         >
           Cancel
         </PillButton>
@@ -267,6 +382,7 @@ export default function StudentProfilePage() {
   const handleStartEditSkill = (skill: SkillItem) => {
     setEditingSkillId(skill.id);
     setEditingSkillName(skill.name);
+    setEditingSkillCategory(skill.category === "non-technical" ? "non-technical" : "technical");
   };
 
   const handleSaveEditSkill = (skillId: string) => {
@@ -274,7 +390,9 @@ export default function StudentProfilePage() {
     setProfile({
       ...profile,
       skills: profile.skills.map((s) =>
-        s.id === skillId ? { ...s, name: editingSkillName.trim() } : s
+        s.id === skillId
+          ? { ...s, name: editingSkillName.trim(), category: editingSkillCategory }
+          : s
       ),
     });
     setEditingSkillId(null);
@@ -376,6 +494,7 @@ export default function StudentProfilePage() {
       const data = await res.json();
       if (res.ok && data.success) {
         setProfile(data.profile);
+        syncCachedProfile(data.profile);
         setFeedback({ text: `Saved "${file.name}" to your profile.`, type: "success" });
       } else {
         setFeedback({ text: data?.error || "Failed to save resume.", type: "error" });
@@ -422,6 +541,7 @@ export default function StudentProfilePage() {
       const data = await res.json();
       if (res.ok && data.success) {
         setProfile(data.profile);
+        syncCachedProfile(data.profile);
         setFeedback({ text: "Resume removed from your profile.", type: "success" });
       }
     } catch {
@@ -463,14 +583,21 @@ export default function StudentProfilePage() {
       const p = parseData.parsed;
       const existingSkillKeys = new Set(profile.skills.map((s) => s.name.trim().toLowerCase()));
       const mergedSkills = [...profile.skills];
-      for (const sName of p.skills || []) {
-        const clean = String(sName || "").trim();
+      for (const sRaw of p.skills || []) {
+        const clean =
+          typeof sRaw === "string"
+            ? sRaw.trim()
+            : String(sRaw?.name || "").trim();
+        const cat: "technical" | "non-technical" =
+          sRaw && typeof sRaw === "object" && sRaw.category === "non-technical"
+            ? "non-technical"
+            : "technical";
         if (clean && !existingSkillKeys.has(clean.toLowerCase())) {
           existingSkillKeys.add(clean.toLowerCase());
           mergedSkills.push({
             id: `sk_res_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             name: clean,
-            category: "technical",
+            category: cat,
             level: "intermediate",
             status: "self_declared",
           });
@@ -492,6 +619,28 @@ export default function StudentProfilePage() {
         }
       }
 
+      const existingExpKeys = new Set(
+        profile.experience.map((e) => `${e.role.trim().toLowerCase()}|${e.company.trim().toLowerCase()}`)
+      );
+      const mergedExperience = [...profile.experience];
+      for (const ex of p.experience || []) {
+        const role = String(ex?.role || "").trim();
+        const company = String(ex?.company || "").trim();
+        if (role && company && !existingExpKeys.has(`${role.toLowerCase()}|${company.toLowerCase()}`)) {
+          existingExpKeys.add(`${role.toLowerCase()}|${company.toLowerCase()}`);
+          mergedExperience.push({
+            id: `exp_res_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            role,
+            company,
+            location: ex.location || undefined,
+            startDate: ex.startDate || "",
+            endDate: ex.endDate || undefined,
+            current: Boolean(ex.current),
+            description: ex.description || "",
+          });
+        }
+      }
+
       const updatedPayload = {
         phone: profile.phone || p.phone || undefined,
         location: profile.location || p.location || undefined,
@@ -506,6 +655,7 @@ export default function StudentProfilePage() {
         portfolioUrl: profile.portfolioUrl || p.portfolioUrl || undefined,
         skills: mergedSkills,
         projects: mergedProjects,
+        experience: mergedExperience,
       };
 
       const saveRes = await fetch("/api/profile/student", {
@@ -516,6 +666,7 @@ export default function StudentProfilePage() {
       const saveData = await saveRes.json();
       if (saveRes.ok && saveData.success) {
         setProfile(saveData.profile);
+        syncCachedProfile(saveData.profile);
         setFeedback({
           text: "Profile updated with details extracted from your resume!",
           type: "success",
@@ -932,15 +1083,15 @@ export default function StudentProfilePage() {
             githubUrl={profile?.githubUrl}
             leetcodeUrl={profile?.leetcodeUrl}
             onUrlsSaved={({ githubUrl, leetcodeUrl }) => {
-              setProfile((p) =>
-                p
-                  ? {
-                      ...p,
-                      githubUrl: githubUrl || undefined,
-                      leetcodeUrl: leetcodeUrl || undefined,
-                    }
-                  : null
-              );
+              if (profile) {
+                const updated: StudentProfile = {
+                  ...profile,
+                  githubUrl: githubUrl || undefined,
+                  leetcodeUrl: leetcodeUrl || undefined,
+                };
+                setProfile(updated);
+                syncCachedProfile(updated);
+              }
               setFeedback({ text: "GitHub & LeetCode profiles synced!", type: "success" });
             }}
           />
@@ -1163,6 +1314,18 @@ export default function StudentProfilePage() {
                               }}
                               className="w-36 text-xs font-medium text-[#173D32] bg-transparent focus:outline-hidden"
                             />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingSkillCategory((prev) =>
+                                  prev === "technical" ? "non-technical" : "technical"
+                                )
+                              }
+                              title="Toggle Technical / Non-Technical category"
+                              className="px-2 py-0.5 rounded-full bg-[#FAFAF5] border border-[#DCEAD2] text-[10px] font-semibold text-[#173D32] hover:bg-[#EAF3E2] cursor-pointer"
+                            >
+                              {editingSkillCategory === "non-technical" ? "Non-Tech" : "Tech"}
+                            </button>
                             <button
                               type="button"
                               onClick={() => handleSaveEditSkill(sk.id)}

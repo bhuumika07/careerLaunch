@@ -63,11 +63,19 @@ const ALLOWED_TRANSITIONS: Record<ApplicationLifecycleStatus, ApplicationLifecyc
   WITHDRAWN: ["SUBMITTED"],
 };
 
+let appsDbCache: { data: any; mtimeMs: number } | null = null;
+
 function readDbStore(): any {
   try {
     const dbPath = path.resolve(process.cwd(), "src/data/db.json");
     if (fs.existsSync(dbPath)) {
-      return JSON.parse(fs.readFileSync(dbPath, "utf-8"));
+      const mtimeMs = fs.statSync(dbPath).mtimeMs;
+      if (appsDbCache && appsDbCache.mtimeMs === mtimeMs) {
+        return appsDbCache.data;
+      }
+      const data = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
+      appsDbCache = { data, mtimeMs };
+      return data;
     }
   } catch (err) {
     console.error("[applicationTrackingService] Failed reading db.json", err);

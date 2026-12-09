@@ -5,39 +5,39 @@ import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
 import {
   MessageSquare,
-  Search,
   Sparkles,
   CheckCircle2,
   AlertCircle,
   AlertTriangle,
-  ArrowRight,
   RefreshCw,
-  Building2,
-  MapPin,
-  Briefcase,
-  Bookmark,
   ExternalLink,
-  X,
-  ArrowLeftRight,
   ChevronDown,
   ChevronUp,
   Lightbulb,
   Target,
   Send,
   Award,
+  Plus,
+  RotateCcw,
+  Copy,
+  Check,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { PillButton } from "@/components/ui/pill-button";
 import { cn } from "@/lib/utils";
+import {
+  cachedFetchJson,
+  getCachedJsonSnapshot,
+  prefetchJson,
+  setCachedJsonSnapshot,
+} from "@/lib/client/fastCache";
+import {
+  TargetRoleSwitcher,
+  getLastTargetRoleId,
+  setLastTargetRoleId,
+  type SelectableRoleJob,
+} from "@/components/student/target-role-switcher";
 
-interface SelectableJob {
-  id: string;
-  title: string;
-  org: string;
-  location?: string;
-  matchScore?: number;
-  sourceTab: "recommended" | "saved" | "explore";
-}
+type SelectableJob = SelectableRoleJob;
 
 type QuestionCategory = "technical" | "project_deep_dive" | "behavioral";
 
@@ -62,9 +62,17 @@ interface InterviewPrepKit {
 
 interface InterviewAnswerEvaluation {
   score: number;
+  verdict?: string;
+  rubric?: {
+    clarity: number;
+    technicalDepth: number;
+    specificity: number;
+  };
   strengths: string[];
+  missingPoints?: string[];
   improvements: string[];
   improvedAnswer: string;
+  followUpQuestion?: string;
   poweredBy: "groq" | "deterministic";
 }
 
@@ -132,127 +140,296 @@ function InterviewPrepContent() {
   const preselectedId = searchParams.get("opportunityId") || "";
 
   const [pickerOpen, setPickerOpen] = React.useState(false);
-  const [activeTab, setActiveTab] = React.useState<"recommended" | "saved" | "explore">("recommended");
-  const [searchQuery, setSearchQuery] = React.useState("");
-  const [jobsLoading, setJobsLoading] = React.useState(true);
+  const [jobsLoading, setJobsLoading] = React.useState(!preselectedId);
   const [recommendedJobs, setRecommendedJobs] = React.useState<SelectableJob[]>([]);
   const [savedJobs, setSavedJobs] = React.useState<SelectableJob[]>([]);
   const [exploreJobs, setExploreJobs] = React.useState<SelectableJob[]>([]);
+  const jobsLoadedRef = React.useRef(false);
 
   const [selectedJobId, setSelectedJobId] = React.useState<string>(preselectedId);
+  const latestPrepJobIdRef = React.useRef<string>(preselectedId);
   const [loadingPrep, setLoadingPrep] = React.useState(false);
+  const [enhancingAi, setEnhancingAi] = React.useState(false);
+  const [loadingMore, setLoadingMore] = React.useState(false);
+  const [pendingAiKit, setPendingAiKit] = React.useState<InterviewPrepKit | null>(null);
   const [prepError, setPrepError] = React.useState<string | null>(null);
   const [prepKit, setPrepKit] = React.useState<InterviewPrepKit | null>(null);
 
-  const [categoryFilter, setCategoryFilter] = React.useState<"all" | QuestionCategory>("all");
+  const [categoryFilter, setCategoryFilter] = React.useState<"all" | "unpracticed" | QuestionCategory>("all");
   const [revealedHints, setRevealedHints] = React.useState<Record<string, boolean>>({});
   const [answers, setAnswers] = React.useState<Record<string, string>>({});
+  const answersRef = React.useRef<Record<string, string>>({});
   const [evaluatingId, setEvaluatingId] = React.useState<string | null>(null);
   const [evaluations, setEvaluations] = React.useState<Record<string, InterviewAnswerEvaluation>>({});
+  const evaluationsRef = React.useRef<Record<string, InterviewAnswerEvaluation>>({});
   const [evalErrors, setEvalErrors] = React.useState<Record<string, string>>({});
+  const [copiedAnswerId, setCopiedAnswerId] = React.useState<string | null>(null);
   const autoSelectedRef = React.useRef(false);
+
+  const persistPracticeState = React.useCallback(
+    (
+      jobId: string,
+      nextAnswers: Record<string, string>,
+      nextEvaluations: Record<string, InterviewAnswerEvaluation>
+    ) => {
+      if (!jobId || typeof window === "undefined") return;
+      try {
+        localStorage.setItem(
+          `cl_prep_practice_${jobId}`,
+          JSON.stringify({ answers: nextAnswers, evaluations: nextEvaluations })
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+    },
+    []
+  );
 
   const loadPrepKit = React.useCallback(
     async (opportunityId: string) => {
       if (!opportunityId) return;
+      latestPrepJobIdRef.current = opportunityId;
       setSelectedJobId(opportunityId);
-      setLoadingPrep(true);
+      setLastTargetRoleId(opportunityId);
       setPrepError(null);
+      setPendingAiKit(null);
       setRevealedHints({});
-      setEvaluations({});
       setEvalErrors({});
 
+      // Hydrate saved practice answers & feedback from localStorage for this role
+      let savedAnswers: Record<string, string> = {};
+      let savedEvaluations: Record<string, InterviewAnswerEvaluation> = {};
+      if (typeof window !== "undefined") {
+        try {
+          const raw = localStorage.getItem(`cl_prep_practice_${opportunityId}`);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed?.answers && typeof parsed.answers === "object") savedAnswers = parsed.answers;
+            if (parsed?.evaluations && typeof parsed.evaluations === "object") savedEvaluations = parsed.evaluations;
+          }
+        } catch {
+          // ignore malformed localStorage
+        }
+      }
+      answersRef.current = savedAnswers;
+      evaluationsRef.current = savedEvaluations;
+      setAnswers(savedAnswers);
+      setEvaluations(savedEvaluations);
+
+      const baseUrl = `/api/student/interview-prep?opportunityId=${encodeURIComponent(opportunityId)}`;
+      const fastUrl = `${baseUrl}&mode=fast`;
+      const cachedFull = getCachedJsonSnapshot<any>(baseUrl, 10 * 60 * 1000);
+      const cachedFast = getCachedJsonSnapshot<any>(fastUrl, 10 * 60 * 1000);
+      const initialSnap =
+        cachedFull?.success && cachedFull.prepKit
+          ? cachedFull
+          : cachedFast?.success && cachedFast.prepKit
+          ? cachedFast
+          : null;
+
+      if (initialSnap?.prepKit) {
+        setPrepKit(initialSnap.prepKit);
+        setLoadingPrep(false);
+      } else {
+        setLoadingPrep(true);
+      }
+      setEnhancingAi(false);
+
+      let painted = Boolean(initialSnap?.prepKit);
+
       try {
-        const res = await fetch(
-          `/api/student/interview-prep?opportunityId=${encodeURIComponent(opportunityId)}`,
-          { cache: "no-store" }
-        );
+        // Phase 1: Instant 9-question starter kit tailored to role + skills + projects (<150ms)
+        if (!cachedFull?.success) {
+          const fastRes = await cachedFetchJson<any>(fastUrl, {
+            staleTimeMs: 45_000,
+            ttlMs: 10 * 60 * 1000,
+          });
+          if (latestPrepJobIdRef.current !== opportunityId) return;
+          if (fastRes.status === 401) {
+            router.push(`/login?redirect=${encodeURIComponent(`/student/interview-prep?opportunityId=${opportunityId}`)}`);
+            return;
+          }
+          if (fastRes.ok && fastRes.data?.success && fastRes.data.prepKit) {
+            painted = true;
+            setPrepKit(fastRes.data.prepKit);
+            setLoadingPrep(false);
+            if (fastRes.data.prepKit.poweredBy === "groq") {
+              setCachedJsonSnapshot(baseUrl, fastRes.data, 10 * 60 * 1000);
+              return;
+            }
+            setEnhancingAi(true);
+          }
+        }
+
+        // Phase 2: Single fast Groq pass generating deeper tailored AI questions
+        const res = await cachedFetchJson<any>(baseUrl, {
+          staleTimeMs: 60_000,
+          ttlMs: 10 * 60 * 1000,
+          onRevalidate: (fresh) => {
+            if (fresh?.success && fresh.prepKit && latestPrepJobIdRef.current === opportunityId) {
+              const hasActiveDrafts = Object.values(answersRef.current).some((v) => v.trim().length > 0);
+              if (!hasActiveDrafts) setPrepKit(fresh.prepKit);
+            }
+          },
+        });
+        if (latestPrepJobIdRef.current !== opportunityId) return;
         if (res.status === 401) {
           router.push(`/login?redirect=${encodeURIComponent(`/student/interview-prep?opportunityId=${opportunityId}`)}`);
           return;
         }
-        const data = await res.json();
-        if (!res.ok || !data.success) {
-          setPrepError(data?.error || "Failed to generate interview prep kit.");
-          setPrepKit(null);
+        const data = res.data;
+        if (!res.ok || !data?.success) {
+          if (!painted) {
+            setPrepError(data?.error || "Failed to generate interview prep kit.");
+            setPrepKit(null);
+          }
           return;
         }
-        setPrepKit(data.prepKit);
+        setCachedJsonSnapshot(baseUrl, data, 10 * 60 * 1000);
+        setCachedJsonSnapshot(fastUrl, data, 10 * 60 * 1000);
+
+        const hasActiveDrafts = Object.values(answersRef.current).some((v) => v.trim().length > 0);
+        if (!painted || !hasActiveDrafts) {
+          setPrepKit(data.prepKit);
+        } else if (data.prepKit?.poweredBy === "groq") {
+          setPendingAiKit(data.prepKit);
+        }
       } catch {
-        setPrepError("Network error while loading interview prep. Please try again.");
+        if (!painted) {
+          setPrepError("Network error while loading interview prep. Please try again.");
+        }
       } finally {
-        setLoadingPrep(false);
+        if (latestPrepJobIdRef.current === opportunityId) {
+          setLoadingPrep(false);
+          setEnhancingAi(false);
+        }
       }
     },
     [router]
   );
 
   React.useEffect(() => {
+    if (jobsLoadedRef.current) return;
+
     let mounted = true;
+    const mapRecommended = (d: any): SelectableJob[] =>
+      (d?.items || d?.opportunities || []).map((item: any) => ({
+        id: item.opportunityId || item.id,
+        title: item.title || "Opportunity",
+        org: item.company || item.org || item.employer || "Company",
+        location: item.location,
+        matchScore: typeof item.matchScore === "number" ? item.matchScore : undefined,
+        sourceTab: "recommended" as const,
+      }));
+
+    // Seed synchronously from client cache if recommended feed was already visited or prefetched
+    const warmRec =
+      getCachedJsonSnapshot<any>("/api/student/recommended?limit=24", 10 * 60 * 1000) ||
+      getCachedJsonSnapshot<any>("/api/student/recommended?limit=10", 10 * 60 * 1000);
+    const warmItems = warmRec ? mapRecommended(warmRec) : [];
+    if (warmItems.length > 0) {
+      setRecommendedJobs(warmItems);
+    }
+
+    const rememberedId = !preselectedId ? getLastTargetRoleId() : "";
+    const immediateId = !preselectedId ? rememberedId || warmItems[0]?.id || "" : "";
+    if (immediateId && !autoSelectedRef.current) {
+      autoSelectedRef.current = true;
+      loadPrepKit(immediateId);
+    }
+
     const loadJobs = async () => {
       setJobsLoading(true);
-      try {
-        const [recRes, savedRes, expRes] = await Promise.all([
-          fetch("/api/student/recommended?limit=30", { cache: "no-store" }).catch(() => null),
-          fetch("/api/student/saved", { cache: "no-store" }).catch(() => null),
-          fetch("/api/opportunities?page=1&limit=40", { cache: "no-store" }).catch(() => null),
-        ]);
+      let recDone = false;
+      let savedDone = false;
+      let firstRecId = warmItems[0]?.id || "";
+      let firstSavedId = "";
+      let firstExpId = "";
 
-        if (!mounted) return;
-
-        let firstRecId = "";
-        let firstSavedId = "";
-        let firstExpId = "";
-
-        if (recRes && recRes.ok) {
-          const d = await recRes.json();
-          const items: SelectableJob[] = (d.items || d.opportunities || []).map((item: any) => ({
-            id: item.opportunityId || item.id,
-            title: item.title || "Opportunity",
-            org: item.company || item.org || item.employer || "Company",
-            location: item.location,
-            matchScore: typeof item.matchScore === "number" ? item.matchScore : undefined,
-            sourceTab: "recommended" as const,
-          }));
-          setRecommendedJobs(items);
-          if (items[0]?.id) firstRecId = items[0].id;
+      const maybeAutoSelect = () => {
+        if (!mounted || preselectedId || autoSelectedRef.current) return;
+        const candidateId =
+          firstRecId ||
+          (recDone ? firstSavedId : "") ||
+          (recDone && savedDone ? firstExpId : "");
+        if (candidateId) {
+          autoSelectedRef.current = true;
+          loadPrepKit(candidateId);
         }
+      };
 
-        if (savedRes && savedRes.ok) {
-          const d = await savedRes.json();
-          const items: SelectableJob[] = (d.saved || [])
-            .map((entry: any) => entry.opportunity)
-            .filter(Boolean)
-            .map((opp: any) => ({
+      const pRec = cachedFetchJson<any>("/api/student/recommended?limit=24", {
+        staleTimeMs: 45_000,
+        ttlMs: 10 * 60 * 1000,
+      })
+        .then((res) => {
+          if (!mounted) return;
+          if (res.ok && res.data) {
+            const items = mapRecommended(res.data);
+            setRecommendedJobs(items);
+            if (items[0]?.id) firstRecId = items[0].id;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          recDone = true;
+          maybeAutoSelect();
+        });
+
+      const pSaved = cachedFetchJson<any>("/api/student/saved", {
+        staleTimeMs: 30_000,
+        ttlMs: 10 * 60 * 1000,
+      })
+        .then((res) => {
+          if (!mounted) return;
+          if (res.ok && res.data) {
+            const items: SelectableJob[] = (res.data.saved || [])
+              .map((entry: any) => entry.opportunity)
+              .filter(Boolean)
+              .map((opp: any) => ({
+                id: opp.id,
+                title: opp.title,
+                org: opp.org || opp.employer || "Company",
+                location: opp.location,
+                sourceTab: "saved" as const,
+              }));
+            setSavedJobs(items);
+            if (items[0]?.id) firstSavedId = items[0].id;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          savedDone = true;
+          maybeAutoSelect();
+        });
+
+      const pExp = cachedFetchJson<any>("/api/opportunities?page=1&limit=20", {
+        staleTimeMs: 45_000,
+        ttlMs: 10 * 60 * 1000,
+      })
+        .then((res) => {
+          if (!mounted) return;
+          if (res.ok && res.data) {
+            const items: SelectableJob[] = (res.data.opportunities || []).map((opp: any) => ({
               id: opp.id,
               title: opp.title,
               org: opp.org || opp.employer || "Company",
               location: opp.location,
-              sourceTab: "saved" as const,
+              sourceTab: "explore" as const,
             }));
-          setSavedJobs(items);
-          if (items[0]?.id) firstSavedId = items[0].id;
-        }
-
-        if (expRes && expRes.ok) {
-          const d = await expRes.json();
-          const items: SelectableJob[] = (d.opportunities || []).map((opp: any) => ({
-            id: opp.id,
-            title: opp.title,
-            org: opp.org || opp.employer || "Company",
-            location: opp.location,
-            sourceTab: "explore" as const,
-          }));
-          setExploreJobs(items);
-          if (items[0]?.id) firstExpId = items[0].id;
-        }
-
-        if (!preselectedId && !autoSelectedRef.current) {
-          const defaultId = firstRecId || firstSavedId || firstExpId;
-          if (defaultId) {
-            autoSelectedRef.current = true;
-            loadPrepKit(defaultId);
+            setExploreJobs(items);
+            if (items[0]?.id) firstExpId = items[0].id;
           }
+        })
+        .catch(() => {})
+        .finally(() => {
+          maybeAutoSelect();
+        });
+
+      try {
+        await Promise.allSettled([pRec, pSaved, pExp]);
+        if (mounted) {
+          jobsLoadedRef.current = true;
         }
       } finally {
         if (mounted) setJobsLoading(false);
@@ -304,6 +481,8 @@ function InterviewPrepContent() {
           question: q.question,
           category: q.category,
           userAnswer,
+          whyAsked: q.whyAsked,
+          talkingPoints: q.talkingPoints,
         }),
       });
       const data = await res.json();
@@ -314,7 +493,12 @@ function InterviewPrepContent() {
         }));
         return;
       }
-      setEvaluations((prev) => ({ ...prev, [q.id]: data.evaluation }));
+      setEvaluations((prev) => {
+        const next = { ...prev, [q.id]: data.evaluation };
+        evaluationsRef.current = next;
+        persistPracticeState(selectedJobId, answersRef.current, next);
+        return next;
+      });
     } catch {
       setEvalErrors((prev) => ({
         ...prev,
@@ -325,29 +509,96 @@ function InterviewPrepContent() {
     }
   };
 
-  const tabJobs =
-    activeTab === "recommended"
-      ? recommendedJobs
-      : activeTab === "saved"
-      ? savedJobs
-      : exploreJobs;
+  const handleLoadMoreQuestions = async () => {
+    if (!selectedJobId || !prepKit || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const existing = prepKit.questions.map((q) => q.question).slice(0, 12).join("||");
+      const url = `/api/student/interview-prep?opportunityId=${encodeURIComponent(selectedJobId)}&more=1&exclude=${encodeURIComponent(existing)}`;
+      const res = await fetch(url, { cache: "no-store" });
+      const data = await res.json();
+      if (res.ok && data?.success && data.prepKit?.questions?.length > 0) {
+        const existingNorm = new Set(prepKit.questions.map((q) => q.question.trim().toLowerCase()));
+        const additions = (data.prepKit.questions as InterviewQuestionItem[]).filter(
+          (q) => !existingNorm.has(q.question.trim().toLowerCase())
+        );
+        if (additions.length > 0) {
+          const updatedKit: InterviewPrepKit = {
+            ...prepKit,
+            poweredBy: data.prepKit.poweredBy === "groq" ? "groq" : prepKit.poweredBy,
+            questions: [...prepKit.questions, ...additions],
+          };
+          setPrepKit(updatedKit);
+          setCachedJsonSnapshot(
+            `/api/student/interview-prep?opportunityId=${encodeURIComponent(selectedJobId)}`,
+            {
+              success: true,
+              opportunity: { id: selectedJobId, title: prepKit.title, org: prepKit.employer },
+              prepKit: updatedKit,
+            },
+            10 * 60 * 1000
+          );
+        }
+      }
+    } catch {
+      // keep existing questions silently on transient error
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
-  const filteredJobs = React.useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return tabJobs;
-    return tabJobs.filter(
-      (j) =>
-        j.title.toLowerCase().includes(q) ||
-        j.org.toLowerCase().includes(q) ||
-        (j.location || "").toLowerCase().includes(q)
-    );
-  }, [tabJobs, searchQuery]);
+  const handleInsertScaffold = (q: InterviewQuestionItem) => {
+    const template =
+      q.category === "behavioral"
+        ? "Situation: \nTask: \nAction (what I specifically did): \nResult (measurable outcome): "
+        : "1. Core design & assumptions: \n2. Trade-off considered: \n3. Edge cases & testing: ";
+    setAnswers((prev) => {
+      const next = { ...prev, [q.id]: template };
+      answersRef.current = next;
+      persistPracticeState(selectedJobId, next, evaluationsRef.current);
+      return next;
+    });
+  };
+
+  const handleCopyModelAnswer = async (qId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedAnswerId(qId);
+      setTimeout(() => setCopiedAnswerId((curr) => (curr === qId ? null : curr)), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleResetPractice = () => {
+    answersRef.current = {};
+    evaluationsRef.current = {};
+    setAnswers({});
+    setEvaluations({});
+    persistPracticeState(selectedJobId, {}, {});
+  };
+
+  const practicedStats = React.useMemo(() => {
+    const qs = prepKit?.questions || [];
+    const evalList = Object.values(evaluations);
+    const practicedCount = qs.filter(
+      (q) => Boolean(evaluations[q.id]) || (answers[q.id] || "").trim().length >= 20
+    ).length;
+    const avgScore =
+      evalList.length > 0
+        ? Math.round((evalList.reduce((acc, e) => acc + e.score, 0) / evalList.length) * 10) / 10
+        : null;
+    return { practicedCount, total: qs.length, avgScore, evaluatedCount: evalList.length };
+  }, [prepKit, evaluations, answers]);
 
   const filteredQuestions = React.useMemo(() => {
     if (!prepKit) return [];
     if (categoryFilter === "all") return prepKit.questions;
+    if (categoryFilter === "unpracticed") {
+      return prepKit.questions.filter((q) => !evaluations[q.id]);
+    }
     return prepKit.questions.filter((q) => q.category === categoryFilter);
-  }, [prepKit, categoryFilter]);
+  }, [prepKit, categoryFilter, evaluations]);
 
   const categoryLabel = (cat: QuestionCategory) => {
     if (cat === "technical") return "Technical";
@@ -375,14 +626,6 @@ function InterviewPrepContent() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <PillButton
-            variant="primary"
-            size="sm"
-            onClick={() => setPickerOpen(true)}
-            icon={<ArrowLeftRight className="size-3.5" />}
-          >
-            {prepKit ? "Change Role" : "Select Target Role"}
-          </PillButton>
           {selectedJobId && (
             <Link href={`/student/skill-gap?opportunityId=${encodeURIComponent(selectedJobId)}`}>
               <PillButton variant="secondary" size="sm">
@@ -393,6 +636,26 @@ function InterviewPrepContent() {
           )}
         </div>
       </div>
+
+      {/* Quick Role Switcher Bar + Modal */}
+      <TargetRoleSwitcher
+        selectedJobId={selectedJobId}
+        recommendedJobs={recommendedJobs}
+        savedJobs={savedJobs}
+        exploreJobs={exploreJobs}
+        jobsLoading={jobsLoading}
+        pickerOpen={pickerOpen}
+        onPickerOpenChange={setPickerOpen}
+        onSelectRole={handleSelectRole}
+        onPrefetchRole={(id) =>
+          prefetchJson(
+            `/api/student/interview-prep?opportunityId=${encodeURIComponent(id)}&mode=fast`,
+            45_000
+          )
+        }
+        modalTitle="Select Target Role for Interview Prep"
+        modalSubtitle="Choose any opportunity from Recommended, Saved, or Explore."
+      />
 
       {/* Main Content */}
       {loadingPrep || (jobsLoading && !prepKit && !prepError) ? (
@@ -453,12 +716,17 @@ function InterviewPrepContent() {
                   <span className="px-2.5 py-0.5 rounded-full bg-[#FAFAF5] border border-[#DCEAD2] text-[11px] font-semibold text-[#173D32]">
                     {prepKit.employer}
                   </span>
-                  {prepKit.poweredBy === "groq" && (
+                  {prepKit.poweredBy === "groq" ? (
                     <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#EAF3E2] text-[#173D32] border border-[#C8DDB8] text-[10px] font-semibold">
                       <Sparkles className="size-3 mr-1 text-[#4E8C2B]" />
                       Groq AI Tailored
                     </span>
-                  )}
+                  ) : enhancingAi ? (
+                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#FAFAF5] text-[#173D32]/75 border border-[#DCEAD2] text-[10px] font-medium">
+                      <RefreshCw className="size-3 mr-1 animate-spin text-[#4E8C2B]" />
+                      Personalizing AI questions...
+                    </span>
+                  ) : null}
                   <Link
                     href={`/opportunities/${prepKit.opportunityId}`}
                     className="text-[11px] font-semibold text-[#4E8C2B] hover:text-[#173D32] hover:underline inline-flex items-center gap-1"
@@ -472,10 +740,47 @@ function InterviewPrepContent() {
                 </h2>
               </div>
 
-              <div className="text-xs text-[#173D32]/70 font-semibold px-3 py-1 rounded-full bg-[#FAFAF5] border border-[#DCEAD2]">
-                {prepKit.questions.length} tailored questions
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-[#173D32]/80 font-semibold px-3 py-1 rounded-full bg-[#FAFAF5] border border-[#DCEAD2]">
+                  {practicedStats.practicedCount} / {practicedStats.total} practiced
+                </span>
+                {practicedStats.avgScore !== null && (
+                  <span className="text-xs font-bold px-3 py-1 rounded-full bg-[#EAF3E2] text-[#173D32] border border-[#C8DDB8]">
+                    Avg Score: {practicedStats.avgScore} / 10
+                  </span>
+                )}
+                {practicedStats.practicedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleResetPractice}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#173D32]/65 hover:text-[#173D32] cursor-pointer px-2 py-1"
+                    title="Clear saved practice answers for this role"
+                  >
+                    <RotateCcw className="size-3" />
+                    Reset
+                  </button>
+                )}
               </div>
             </div>
+
+            {pendingAiKit && (
+              <div className="p-3 rounded-2xl bg-[#EAF3E2] border border-[#A3D977] flex flex-wrap items-center justify-between gap-2 text-xs text-[#173D32]">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <Sparkles className="size-3.5 text-[#4E8C2B]" />
+                  Deep AI-personalized questions for {prepKit.title} are ready.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrepKit(pendingAiKit);
+                    setPendingAiKit(null);
+                  }}
+                  className="px-3 py-1 rounded-full bg-[#173D32] text-white text-[11px] font-bold hover:opacity-90 cursor-pointer"
+                >
+                  Switch to AI Questions
+                </button>
+              </div>
+            )}
 
             {prepKit.focusTopics.length > 0 && (
               <div className="space-y-2 pt-3 border-t border-[#DCEAD2]">
@@ -501,6 +806,10 @@ function InterviewPrepContent() {
             {(
               [
                 { id: "all", label: `All (${prepKit.questions.length})` },
+                {
+                  id: "unpracticed",
+                  label: `Unpracticed (${prepKit.questions.filter((q) => !evaluations[q.id]).length})`,
+                },
                 {
                   id: "technical",
                   label: `Technical (${prepKit.questions.filter((q) => q.category === "technical").length})`,
@@ -614,14 +923,31 @@ function InterviewPrepContent() {
 
                   {/* Practice Answer Input */}
                   <div className="space-y-2.5 pt-2 border-t border-[#DCEAD2]">
-                    <label className="text-[11px] font-bold uppercase tracking-wider text-[#173D32]/70 block">
-                      Practice Your Answer
-                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-bold uppercase tracking-wider text-[#173D32]/70 block">
+                        Practice Your Answer
+                      </label>
+                      {!(answers[q.id] || "").trim() && (
+                        <button
+                          type="button"
+                          onClick={() => handleInsertScaffold(q)}
+                          className="text-[11px] font-semibold text-[#4E8C2B] hover:text-[#173D32] hover:underline cursor-pointer"
+                        >
+                          {q.category === "behavioral" ? "+ Insert STAR Outline" : "+ Insert Structure Hint"}
+                        </button>
+                      )}
+                    </div>
                     <textarea
                       value={answers[q.id] || ""}
-                      onChange={(e) =>
-                        setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAnswers((prev) => {
+                          const next = { ...prev, [q.id]: val };
+                          answersRef.current = next;
+                          persistPracticeState(selectedJobId, next, evaluationsRef.current);
+                          return next;
+                        });
+                      }}
                       placeholder="Draft your answer here as you would say it in the interview..."
                       rows={3}
                       className="w-full p-3.5 rounded-2xl border border-[#DCEAD2] bg-[#FAFAF5] text-xs sm:text-sm text-[#173D32] placeholder:text-[#173D32]/45 focus:outline-none focus:ring-2 focus:ring-[#A3D977] focus:border-[#4E8C2B] resize-y"
@@ -653,35 +979,104 @@ function InterviewPrepContent() {
                       </div>
                     )}
 
-                    {/* AI Feedback Result */}
+                    {/* Detailed AI Answer Feedback */}
                     {evalResult && (
-                      <div className="p-5 rounded-2xl bg-[#EAF3E2]/70 border border-[#C8DDB8] space-y-4 mt-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 text-xs font-bold text-[#173D32]">
+                      <div className="p-5 rounded-2xl bg-[#EAF3E2]/65 border border-[#C8DDB8] space-y-4 mt-2">
+                        {/* Header & Overall Score */}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-[#173D32]">
                             <Award className="size-4 text-[#4E8C2B]" />
-                            <span>AI Answer Feedback</span>
+                            <span>Detailed Interview Coaching Feedback</span>
+                            {evalResult.poweredBy === "groq" ? (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-white border border-[#C8DDB8] text-[10px] font-semibold text-[#173D32]">
+                                <Sparkles className="size-2.5 mr-1 text-[#4E8C2B]" />
+                                Groq AI Coach
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#FAFAF5] border border-[#DCEAD2] text-[10px] font-medium text-[#173D32]/70">
+                                Structured Rubric
+                              </span>
+                            )}
                           </div>
-                          <span className="px-2.5 py-0.5 rounded-full bg-[#173D32] text-white text-xs font-bold">
+                          <span
+                            className={cn(
+                              "px-3 py-0.5 rounded-full text-xs font-bold",
+                              evalResult.score >= 7
+                                ? "bg-[#173D32] text-[#A3D977]"
+                                : evalResult.score >= 4
+                                ? "bg-[#173D32] text-white"
+                                : "bg-danger text-white"
+                            )}
+                          >
                             Score: {evalResult.score} / 10
                           </span>
                         </div>
 
+                        {/* Coach Verdict */}
+                        {evalResult.verdict && (
+                          <div className="p-3.5 rounded-xl bg-white/90 border border-[#C8DDB8] text-xs text-[#173D32] leading-relaxed">
+                            <strong className="font-semibold">Coach Verdict: </strong>
+                            {evalResult.verdict}
+                          </div>
+                        )}
+
+                        {/* 3-Dimension Rubric Breakdown */}
+                        {evalResult.rubric && (
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            {[
+                              { label: "Clarity & Structure", score: evalResult.rubric.clarity },
+                              { label: "Technical / Role Depth", score: evalResult.rubric.technicalDepth },
+                              { label: "Specificity & Impact", score: evalResult.rubric.specificity },
+                            ].map((dim) => (
+                              <div
+                                key={dim.label}
+                                className="p-3 rounded-xl bg-white border border-[#DCEAD2] space-y-1.5"
+                              >
+                                <div className="flex items-center justify-between text-[11px] font-semibold text-[#173D32]">
+                                  <span>{dim.label}</span>
+                                  <span className="font-bold">{dim.score}/10</span>
+                                </div>
+                                <div className="h-1.5 w-full rounded-full bg-[#EAF3E2] overflow-hidden">
+                                  <div
+                                    className={cn(
+                                      "h-full rounded-full transition-all",
+                                      dim.score >= 7
+                                        ? "bg-[#4E8C2B]"
+                                        : dim.score >= 4
+                                        ? "bg-[#173D32]"
+                                        : "bg-danger"
+                                    )}
+                                    style={{ width: `${Math.min(100, Math.max(10, dim.score * 10))}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Strengths, Missing Key Points & Actionable Improvements */}
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                          <div className="space-y-1.5">
+                          <div className="p-3.5 rounded-xl bg-white/80 border border-[#DCEAD2] space-y-1.5">
                             <span className="font-bold text-[#173D32] uppercase tracking-wider text-[10px]">
                               What Worked Well
                             </span>
-                            <ul className="space-y-1 text-[#173D32]/85">
-                              {evalResult.strengths.map((s, i) => (
-                                <li key={i} className="flex items-start gap-1.5">
-                                  <CheckCircle2 className="size-3.5 text-[#4E8C2B] shrink-0 mt-0.5" />
-                                  <span>{s}</span>
-                                </li>
-                              ))}
-                            </ul>
+                            {evalResult.strengths.length > 0 ? (
+                              <ul className="space-y-1 text-[#173D32]/85">
+                                {evalResult.strengths.map((s, i) => (
+                                  <li key={i} className="flex items-start gap-1.5">
+                                    <CheckCircle2 className="size-3.5 text-[#4E8C2B] shrink-0 mt-0.5" />
+                                    <span>{s}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <p className="text-[11px] text-[#173D32]/65 italic">
+                                No answer substance demonstrated yet—review the missed key points and model answer below before re-trying.
+                              </p>
+                            )}
                           </div>
 
-                          <div className="space-y-1.5">
+                          <div className="p-3.5 rounded-xl bg-white/80 border border-[#DCEAD2] space-y-1.5">
                             <span className="font-bold text-[#173D32] uppercase tracking-wider text-[10px]">
                               How to Improve
                             </span>
@@ -696,12 +1091,59 @@ function InterviewPrepContent() {
                           </div>
                         </div>
 
-                        <div className="pt-3 border-t border-[#C8DDB8] space-y-1.5">
-                          <span className="font-bold text-[#173D32] uppercase tracking-wider text-[10px] block">
-                            Polished Answer Example
-                          </span>
+                        {evalResult.missingPoints && evalResult.missingPoints.length > 0 && (
+                          <div className="p-3.5 rounded-xl bg-white/80 border border-[#DCEAD2] space-y-1.5 text-xs">
+                            <span className="font-bold text-[#173D32] uppercase tracking-wider text-[10px] block">
+                              Key Concepts / Details Missing From Your Answer
+                            </span>
+                            <ul className="space-y-1 text-[#173D32]/85">
+                              {evalResult.missingPoints.map((mp, i) => (
+                                <li key={i} className="flex items-start gap-1.5">
+                                  <Target className="size-3.5 text-[#4E8C2B] shrink-0 mt-0.5" />
+                                  <span>{mp}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {/* Personalized Model Interview Answer */}
+                        <div className="p-4 rounded-xl bg-white border border-[#C8DDB8] space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-[#173D32] uppercase tracking-wider text-[10px]">
+                              Strong Model Answer Example (Personalized to Your Profile)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyModelAnswer(q.id, evalResult.improvedAnswer)}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#4E8C2B] hover:text-[#173D32] cursor-pointer"
+                            >
+                              {copiedAnswerId === q.id ? (
+                                <>
+                                  <Check className="size-3" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="size-3" />
+                                  Copy
+                                </>
+                              )}
+                            </button>
+                          </div>
                           <FormattedAnswer text={evalResult.improvedAnswer} />
                         </div>
+
+                        {/* Likely Follow-Up Question */}
+                        {evalResult.followUpQuestion && (
+                          <div className="p-3.5 rounded-xl bg-[#FAFAF5] border border-[#DCEAD2] text-xs text-[#173D32] flex items-start gap-2">
+                            <MessageSquare className="size-3.5 text-[#4E8C2B] shrink-0 mt-0.5" />
+                            <div>
+                              <span className="font-bold">Likely Follow-Up Question: </span>
+                              <span className="text-[#173D32]/85">{evalResult.followUpQuestion}</span>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -709,139 +1151,23 @@ function InterviewPrepContent() {
               );
             })}
           </div>
-        </div>
-      )}
 
-      {/* Change Role Modal */}
-      {pickerOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setPickerOpen(false)}
-        >
-          <div
-            className="w-full max-w-2xl bg-white border border-[#DCEAD2] rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="p-5 border-b border-[#DCEAD2] flex items-center justify-between gap-4">
-              <div>
-                <h2 className="font-heading text-lg font-bold text-[#173D32]">
-                  Select Target Role for Interview Prep
-                </h2>
-                <p className="text-xs text-[#173D32]/70">
-                  Choose any opportunity from Recommended, Saved, or Explore.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPickerOpen(false)}
-                aria-label="Close modal"
-                className="size-8 rounded-full flex items-center justify-center text-[#173D32]/65 hover:text-[#173D32] hover:bg-[#EAF3E2] cursor-pointer"
-              >
-                <X className="size-4" />
-              </button>
-            </div>
-
-            <div className="p-4 border-b border-[#DCEAD2] space-y-3 bg-[#FAFAF5]">
-              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#EAF3E2]/70 border border-[#DCEAD2] text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("recommended")}
-                  className={cn(
-                    "py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer",
-                    activeTab === "recommended"
-                      ? "bg-[#173D32] text-white shadow-xs"
-                      : "text-[#173D32]/75 hover:text-[#173D32]"
-                  )}
-                >
-                  <Sparkles className="size-3.5" />
-                  <span>Recommended ({recommendedJobs.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("saved")}
-                  className={cn(
-                    "py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer",
-                    activeTab === "saved"
-                      ? "bg-[#173D32] text-white shadow-xs"
-                      : "text-[#173D32]/75 hover:text-[#173D32]"
-                  )}
-                >
-                  <Bookmark className="size-3.5" />
-                  <span>Saved ({savedJobs.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("explore")}
-                  className={cn(
-                    "py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer",
-                    activeTab === "explore"
-                      ? "bg-[#173D32] text-white shadow-xs"
-                      : "text-[#173D32]/75 hover:text-[#173D32]"
-                  )}
-                >
-                  <Briefcase className="size-3.5" />
-                  <span>Explore ({exploreJobs.length})</span>
-                </button>
-              </div>
-
-              <div className="relative">
-                <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-[#173D32]/50" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search by job title, company, or location..."
-                  className="w-full pl-10 pr-3 py-2.5 rounded-xl border border-[#DCEAD2] bg-white text-xs text-[#173D32] placeholder:text-[#173D32]/45 focus:outline-none focus:ring-2 focus:ring-[#A3D977]"
-                />
-              </div>
-            </div>
-
-            <div className="p-4 space-y-2 overflow-y-auto flex-1">
-              {jobsLoading ? (
-                <div className="space-y-2.5 animate-pulse">
-                  {[1, 2, 3, 4].map((n) => (
-                    <div key={n} className="h-16 rounded-2xl bg-[#FAFAF5] border border-[#DCEAD2]" />
-                  ))}
-                </div>
-              ) : filteredJobs.length === 0 ? (
-                <div className="p-8 text-center rounded-2xl bg-[#FAFAF5] border border-[#DCEAD2] text-xs text-[#173D32]/70">
-                  No matching roles found. Try another tab or search term.
-                </div>
-              ) : (
-                filteredJobs.map((job) => (
-                  <button
-                    key={job.id}
-                    type="button"
-                    onClick={() => handleSelectRole(job.id)}
-                    className={cn(
-                      "w-full text-left p-4 rounded-2xl border transition-all cursor-pointer flex items-center justify-between gap-3",
-                      selectedJobId === job.id
-                        ? "border-[#4E8C2B] bg-[#EAF3E2]/70 ring-1 ring-[#A3D977]"
-                        : "border-[#DCEAD2] bg-white hover:border-[#A3D977] hover:bg-[#FAFAF5]"
-                    )}
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="text-xs sm:text-sm font-bold text-[#173D32] truncate">
-                        {job.title}
-                      </div>
-                      <div className="flex items-center gap-3 text-[11px] text-[#173D32]/70">
-                        <span className="inline-flex items-center gap-1 truncate">
-                          <Building2 className="size-3 shrink-0" />
-                          {job.org}
-                        </span>
-                        {job.location && (
-                          <span className="inline-flex items-center gap-1 truncate">
-                            <MapPin className="size-3 shrink-0" />
-                            {job.location}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <ArrowRight className="size-4 text-[#4E8C2B] shrink-0" />
-                  </button>
-                ))
-              )}
-            </div>
+          <div className="flex justify-center pt-2">
+            <PillButton
+              variant="secondary"
+              size="sm"
+              disabled={loadingMore}
+              onClick={handleLoadMoreQuestions}
+              icon={
+                loadingMore ? (
+                  <RefreshCw className="size-3.5 animate-spin" />
+                ) : (
+                  <Plus className="size-3.5" />
+                )
+              }
+            >
+              {loadingMore ? "Generating more questions..." : "Generate 6 More Tailored Questions"}
+            </PillButton>
           </div>
         </div>
       )}

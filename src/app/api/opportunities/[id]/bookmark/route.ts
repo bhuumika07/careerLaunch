@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { readDb, writeDb, BookmarkRecord } from "@/lib/db";
 import { requireAuth, handleAuthError } from "@/lib/auth-guard";
 import { prisma } from "@/lib/prisma";
+import { invalidateCacheKey } from "@/lib/cache/serverCache";
 
 async function removeBookmarkEverywhere(userId: string, opportunityId: string) {
   try {
@@ -106,6 +107,8 @@ export async function POST(
       // ignore local fallback write error on read-only FS
     }
 
+    invalidateCacheKey("student_saved", user.id);
+
     return NextResponse.json({
       success: true,
       bookmarked: isBookmarked,
@@ -126,6 +129,7 @@ export async function DELETE(
     const { id } = await params;
 
     await removeBookmarkEverywhere(user.id, id);
+    invalidateCacheKey("student_saved", user.id);
 
     return NextResponse.json({
       success: true,

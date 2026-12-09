@@ -43,6 +43,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+import { cachedFetchJson, getCachedJsonSnapshot, invalidateClientCache } from "@/lib/client/fastCache";
 
 interface EligibilityCriterionCheck {
   criterion: string;
@@ -104,15 +105,47 @@ interface FeedSummary {
   competitiveReachCount: number;
 }
 
+interface FeedDiagnostics {
+  totalEvaluated: number;
+  eligibleCount: number;
+  missingFields: string[];
+  blockedCounts: {
+    graduationYear: number;
+    degree: number;
+    cgpa: number;
+  };
+}
+
+interface CareerRoleOption {
+  id: string;
+  canonicalName: string;
+  domain: string;
+  description?: string | null;
+}
+
+const RECOMMENDED_FEED_URL = "/api/student/recommended?limit=30";
+
 export default function RecommendedOpportunitiesPage() {
-  const [items, setItems] = React.useState<OpportunityMatchResult[]>([]);
-  const [summary, setSummary] = React.useState<FeedSummary>({
-    readyToBagCount: 0,
-    strongContenderCount: 0,
-    competitiveReachCount: 0,
-  });
-  const [targetRoles, setTargetRoles] = React.useState<string[]>([]);
-  const [loading, setLoading] = React.useState(true);
+  const initialRec = getCachedJsonSnapshot<any>(RECOMMENDED_FEED_URL);
+  const initialHasItems = Boolean(initialRec?.items && initialRec.items.length > 0);
+  const [items, setItems] = React.useState<OpportunityMatchResult[]>(initialRec?.items || []);
+  const [summary, setSummary] = React.useState<FeedSummary>(
+    initialRec?.summary || {
+      readyToBagCount: 0,
+      strongContenderCount: 0,
+      competitiveReachCount: 0,
+    }
+  );
+  const [targetRoles, setTargetRoles] = React.useState<string[]>(
+    initialRec?.studentTargetRoles || []
+  );
+  const [targetRolesInferred, setTargetRolesInferred] = React.useState<boolean>(
+    Boolean(initialRec?.targetRolesInferred)
+  );
+  const [diagnostics, setDiagnostics] = React.useState<FeedDiagnostics | null>(
+    initialRec?.diagnostics || null
+  );
+  const [loading, setLoading] = React.useState(!initialHasItems);
   const [selectedBagFilter, setSelectedBagFilter] = React.useState<
     "ALL" | "READY_TO_BAG" | "STRONG_CONTENDER" | "TARGET_ROLES"
   >("ALL");
@@ -123,28 +156,142 @@ export default function RecommendedOpportunitiesPage() {
   const ITEMS_PER_PAGE = 10;
   const [feedbackNotice, setFeedbackNotice] = React.useState<string | null>(null);
 
-  const fetchRecommendations = React.useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch("/api/student/recommended?limit=24");
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setItems(data.items || []);
-        setTargetRoles(data.studentTargetRoles || []);
-        if (data.summary) {
-          setSummary(data.summary);
-        }
-      }
-    } catch (err) {
-      console.error("Failed to load recommended feed:", err);
-    } finally {
-      setLoading(false);
+  const [editingRoles, setEditingRoles] = React.useState(false);
+  const [catalogRoles, setCatalogRoles] = React.useState<CareerRoleOption[]>([]);
+  const [selectedEditRoles, setSelectedEditRoles] = React.useState<string[]>([]);
+  const [loadingRolesCatalog, setLoadingRolesCatalog] = React.useState(false);
+  const [savingRoles, setSavingRoles] = React.useState(false);
+  const [roleSaveError, setRoleSaveError] = React.useState<string | null>(null);
+
+  const applyFeedPayload = React.useCallback((payload: any) => {
+    setItems(payload.items || []);
+    setTargetRoles(payload.studentTargetRoles || []);
+    setTargetRolesInferred(Boolean(payload.targetRolesInferred));
+    if (payload.summary) {
+      setSummary(payload.summary);
+    }
+    if (payload.diagnostics) {
+      setDiagnostics(payload.diagnostics);
     }
   }, []);
 
+  const fetchRecommendations = React.useCallback(
+    async (forceRefresh: boolean = false) => {
+      const snap = getCachedJsonSnapshot<any>(RECOMMENDED_FEED_URL);
+      const snapEmpty = Boolean(snap && Array.isArray(snap.items) && snap.items.length === 0);
+      const shouldBypassCache = forceRefresh || !snap || snapEmpty;
+
+      if (shouldBypassCache) {
+        setLoading(true);
+      }
+
+      try {
+        const requestUrl = forceRefresh
+          ? "/api/student/recommended?limit=30&refresh=1"
+          : RECOMMENDED_FEED_URL;
+
+        const res = await cachedFetchJson<any>(requestUrl, {
+          staleTimeMs: shouldBypassCache ? 0 : 30_000,
+          forceRefresh: shouldBypassCache,
+          onRevalidate: (fresh) => {
+            if (fresh?.success) {
+              applyFeedPayload(fresh);
+            }
+          },
+        });
+        const data = res.data;
+        if (res.ok && data?.success) {
+          applyFeedPayload(data);
+          if (forceRefresh) {
+            cachedFetchJson<any>(RECOMMENDED_FEED_URL, { forceRefresh: true }).catch(() => {});
+          }
+        }
+      } catch (err) {
+        console.error("Failed to load recommended feed:", err);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [applyFeedPayload]
+  );
+
   React.useEffect(() => {
-    fetchRecommendations();
+    fetchRecommendations(false);
   }, [fetchRecommendations]);
+
+  const openRoleEditor = React.useCallback(async () => {
+    setRoleSaveError(null);
+    setSelectedEditRoles(targetRoles.slice(0, 3));
+    setEditingRoles(true);
+    if (catalogRoles.length === 0) {
+      setLoadingRolesCatalog(true);
+      try {
+        const res = await fetch("/api/career-roles");
+        const data = await res.json();
+        if (res.ok && data?.success && Array.isArray(data.roles)) {
+          setCatalogRoles(data.roles);
+        }
+      } catch {
+        setRoleSaveError("Could not load role catalog. Please try again.");
+      } finally {
+        setLoadingRolesCatalog(false);
+      }
+    }
+  }, [catalogRoles.length, targetRoles]);
+
+  const toggleRoleSelection = React.useCallback((canonicalName: string) => {
+    setRoleSaveError(null);
+    setSelectedEditRoles((prev) => {
+      if (prev.includes(canonicalName)) {
+        return prev.filter((r) => r !== canonicalName);
+      }
+      if (prev.length >= 3) {
+        setRoleSaveError("You can select up to 3 primary target roles.");
+        return prev;
+      }
+      return [...prev, canonicalName];
+    });
+  }, []);
+
+  const handleSaveTargetRoles = React.useCallback(async () => {
+    setSavingRoles(true);
+    setRoleSaveError(null);
+    try {
+      const interests = selectedEditRoles.map((roleName, index) => {
+        const found = catalogRoles.find(
+          (r) => r.canonicalName.toLowerCase() === roleName.toLowerCase()
+        );
+        return {
+          targetRole: found?.canonicalName || roleName,
+          domain: found?.domain || "engineering",
+          priority: index + 1,
+        };
+      });
+
+      const res = await fetch("/api/student/career-interests", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ interests }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setRoleSaveError(data?.error || "Failed to save target roles.");
+        return;
+      }
+
+      setEditingRoles(false);
+      setFeedbackNotice(
+        interests.length > 0
+          ? "Target roles updated! Re-ranking your recommendations..."
+          : "Cleared custom roles. Re-ranking using your profile & skills..."
+      );
+      await fetchRecommendations(true);
+    } catch {
+      setRoleSaveError("Network error while saving target roles.");
+    } finally {
+      setSavingRoles(false);
+    }
+  }, [catalogRoles, fetchRecommendations, selectedEditRoles]);
 
   const handleFeedback = async (opportunityId: string, feedbackType: string) => {
     try {
@@ -153,6 +300,8 @@ export default function RecommendedOpportunitiesPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ opportunityId, feedbackType }),
       });
+      invalidateClientCache("/api/student/recommended");
+      invalidateClientCache("/api/student/applications");
       setItems((prev) => prev.filter((i) => i.opportunityId !== opportunityId));
       setFeedbackNotice(
         feedbackType === "NOT_RELEVANT"
@@ -272,7 +421,7 @@ export default function RecommendedOpportunitiesPage() {
             type="button"
             variant="secondary"
             size="sm"
-            onClick={fetchRecommendations}
+            onClick={() => fetchRecommendations(true)}
             disabled={loading}
             icon={<RefreshCw className={cn("size-3.5", loading && "animate-spin")} />}
             className="text-xs self-start md:self-auto"
@@ -281,22 +430,109 @@ export default function RecommendedOpportunitiesPage() {
           </PillButton>
         </div>
 
-        {targetRoles.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+        <div className="space-y-2.5 pt-1">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs text-[#173D32]/65 font-semibold flex items-center gap-1">
               <Target className="size-3.5 text-[#4E8C2B]" />
-              Target Roles:
+              {targetRolesInferred ? "Inferred Roles:" : "Target Roles:"}
             </span>
-            {targetRoles.map((role, idx) => (
-              <span
-                key={idx}
-                className="px-2.5 py-0.5 rounded-full bg-[#EAF3E2] border border-[#C8DDB8] text-xs font-semibold text-[#173D32]"
-              >
-                {role}
+            {targetRoles.length > 0 ? (
+              targetRoles.map((role, idx) => (
+                <span
+                  key={idx}
+                  className={cn(
+                    "px-2.5 py-0.5 rounded-full text-xs font-semibold border",
+                    targetRolesInferred
+                      ? "bg-[#FAFAF5] border-[#DCEAD2] text-[#173D32]/85"
+                      : "bg-[#EAF3E2] border-[#C8DDB8] text-[#173D32]"
+                  )}
+                >
+                  {role}
+                </span>
+              ))
+            ) : (
+              <span className="text-xs text-[#173D32]/55 italic">
+                No target roles set yet
               </span>
-            ))}
+            )}
+            {targetRolesInferred && targetRoles.length > 0 && (
+              <span className="text-[11px] text-[#4E8C2B] font-medium">
+                (Auto-detected from your skills &amp; projects)
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => (editingRoles ? setEditingRoles(false) : openRoleEditor())}
+              className="px-2.5 py-0.5 rounded-full border border-[#DCEAD2] bg-white hover:bg-[#EAF3E2] text-[11px] font-semibold text-[#173D32] transition-colors"
+            >
+              {editingRoles ? "Close" : targetRoles.length > 0 ? "Edit Roles" : "+ Set Target Roles"}
+            </button>
           </div>
-        )}
+
+          {editingRoles && (
+            <div className="p-4 rounded-2xl bg-[#FAFAF5] border border-[#DCEAD2] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-[#173D32]">
+                    Select up to 3 Target Roles ({selectedEditRoles.length}/3)
+                  </p>
+                  <p className="text-[11px] text-[#173D32]/65">
+                    Prioritizes internships &amp; roles aligned with your career goals.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingRoles(false)}
+                    className="px-3 py-1.5 rounded-full text-xs font-semibold text-[#173D32]/70 hover:bg-white transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <PillButton
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={savingRoles}
+                    onClick={handleSaveTargetRoles}
+                  >
+                    {savingRoles ? "Saving..." : "Save & Rematch"}
+                  </PillButton>
+                </div>
+              </div>
+
+              {roleSaveError && (
+                <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-1.5">
+                  {roleSaveError}
+                </p>
+              )}
+
+              {loadingRolesCatalog ? (
+                <p className="text-xs text-[#173D32]/60 py-2">Loading career roles...</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto pr-1">
+                  {catalogRoles.map((role) => {
+                    const active = selectedEditRoles.includes(role.canonicalName);
+                    return (
+                      <button
+                        key={role.id}
+                        type="button"
+                        onClick={() => toggleRoleSelection(role.canonicalName)}
+                        className={cn(
+                          "px-2.5 py-1 rounded-full text-xs font-medium border transition-colors",
+                          active
+                            ? "bg-[#173D32] text-[#A3D977] border-[#173D32]"
+                            : "bg-white text-[#173D32]/80 border-[#DCEAD2] hover:border-[#4E8C2B]"
+                        )}
+                      >
+                        {role.canonicalName}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         {feedbackNotice && (
           <div className="p-3 bg-[#EAF3E2] border border-[#C8DDB8] rounded-xl text-xs text-[#173D32] flex items-center justify-between">
@@ -400,15 +636,93 @@ export default function RecommendedOpportunitiesPage() {
       </div>
 
       {/* Search & Sort Controls */}
-      <div className="p-3.5 rounded-2xl bg-white border border-[#DCEAD2] shadow-xs flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-[#173D32]/45" />
-          <Input
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search by role, company, or skill..."
-            className="pl-9 h-9 bg-[#FAFAF5] border-[#DCEAD2] text-xs"
-          />
+      {!loading &&
+        diagnostics &&
+        (diagnostics.missingFields.length > 0 || items.length === 0) && (
+          <div className="p-4 rounded-2xl bg-[#FFFDF4] border border-[#E5DEC0] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <p className="text-xs font-bold text-[#173D32] flex items-center gap-1.5">
+                <TrendingUp className="size-3.5 text-[#4E8C2B]" />
+                {items.length === 0
+                  ? "No eligible opportunities matched your current profile constraints"
+                  : "Boost recommendation accuracy by completing missing profile fields"}
+              </p>
+              <p className="text-xs text-[#173D32]/75 leading-relaxed">
+                {diagnostics.missingFields.length > 0 && (
+                  <>
+                    Missing on your profile:{" "}
+                    <span className="font-semibold text-[#173D32]">
+                      {diagnostics.missingFields.join(", ")}
+                    </span>
+                    .{" "}
+                  </>
+                )}
+                Evaluated {diagnostics.totalEvaluated} active listings ({diagnostics.eligibleCount}{" "}
+                eligible
+                {diagnostics.blockedCounts.graduationYear > 0
+                  ? `, ${diagnostics.blockedCounts.graduationYear} filtered by graduation year`
+                  : ""}
+                {diagnostics.blockedCounts.degree > 0
+                  ? `, ${diagnostics.blockedCounts.degree} filtered by degree`
+                  : ""}
+                {diagnostics.blockedCounts.cgpa > 0
+                  ? `, ${diagnostics.blockedCounts.cgpa} filtered by minimum CGPA`
+                  : ""}
+                ).
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Link href="/student/profile">
+                <PillButton variant="primary" size="sm">
+                  Complete Profile
+                </PillButton>
+              </Link>
+            </div>
+          </div>
+        )}
+
+      <div className="p-3.5 rounded-2xl bg-white border border-[#DCEAD2] shadow-xs flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1">
+          <div className="relative flex-1 max-w-md">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-[#173D32]/45" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search by role, company, or skill..."
+              className="pl-9 h-9 bg-[#FAFAF5] border-[#DCEAD2] text-xs"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { value: "ALL", label: "All Modes" },
+                { value: "REMOTE", label: "Remote" },
+                { value: "HYBRID", label: "Hybrid" },
+                { value: "ONSITE", label: "Onsite" },
+              ] as const
+            ).map((mode) => {
+              const active = filterWorkplace === mode.value;
+              return (
+                <button
+                  key={mode.value}
+                  type="button"
+                  onClick={() => {
+                    setFilterWorkplace(mode.value);
+                    setCurrentPage(1);
+                  }}
+                  className={cn(
+                    "px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors",
+                    active
+                      ? "bg-[#173D32] text-[#A3D977] border-[#173D32]"
+                      : "bg-[#FAFAF5] text-[#173D32]/75 border-[#DCEAD2] hover:bg-[#EAF3E2]"
+                  )}
+                >
+                  {mode.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -437,22 +751,43 @@ export default function RecommendedOpportunitiesPage() {
         </div>
       ) : filteredItems.length === 0 ? (
         <div className="p-12 text-center text-[#173D32]/70 bg-white rounded-3xl border border-[#DCEAD2] space-y-3">
-          <p className="font-semibold text-[#173D32] text-base">No opportunities matching this filter.</p>
-          <p className="text-xs max-w-md mx-auto">
-            Try switching to &quot;Total Eligible&quot; or update your skills and profile details to expand your matching pool.
+          <p className="font-semibold text-[#173D32] text-base">
+            {items.length === 0
+              ? "No personalized recommendations found yet."
+              : "No opportunities matching these filters."}
           </p>
-          <div className="pt-2 flex justify-center gap-3">
-            <PillButton
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                setSelectedBagFilter("ALL");
-                setSearchQuery("");
-              }}
-            >
-              View All Recommendations
-            </PillButton>
+          <p className="text-xs max-w-md mx-auto">
+            {items.length === 0
+              ? diagnostics?.missingFields?.length
+                ? `Add your ${diagnostics.missingFields.join(", ")} on your profile or refresh your resume sync to unlock matching opportunities.`
+                : "Try updating your skills, degree details, or target career roles on your profile and clicking Refresh Matches."
+              : "Try switching to \"Total Eligible\" or clearing the workplace/search filter to see more matches."}
+          </p>
+          <div className="pt-2 flex flex-wrap justify-center gap-3">
+            {items.length > 0 ? (
+              <PillButton
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setSelectedBagFilter("ALL");
+                  setFilterWorkplace("ALL");
+                  setSearchQuery("");
+                  setCurrentPage(1);
+                }}
+              >
+                View All Recommendations
+              </PillButton>
+            ) : (
+              <PillButton
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => fetchRecommendations(true)}
+              >
+                Refresh Matches
+              </PillButton>
+            )}
             <Link href="/student/profile">
               <PillButton variant="primary" size="sm">
                 Update Profile

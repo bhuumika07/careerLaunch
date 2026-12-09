@@ -23,19 +23,31 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip } from "@/components/ui/tooltip";
 import { NotificationRecord } from "@/lib/db";
+import { cachedFetchJson, getCachedJsonSnapshot, invalidateClientCache } from "@/lib/client/fastCache";
 
 export function NotificationDropdown() {
-  const [notifications, setNotifications] = React.useState<NotificationRecord[]>([]);
-  const [unreadCount, setUnreadCount] = React.useState(0);
+  const cachedInit = getCachedJsonSnapshot<any>("/api/notifications");
+  const [notifications, setNotifications] = React.useState<NotificationRecord[]>(
+    cachedInit?.notifications || []
+  );
+  const [unreadCount, setUnreadCount] = React.useState<number>(cachedInit?.unreadCount || 0);
   const [open, setOpen] = React.useState(false);
 
-  const fetchNotifs = React.useCallback(async () => {
+  const fetchNotifs = React.useCallback(async (force = false) => {
     try {
-      const res = await fetch("/api/notifications");
-      const data = await res.json();
-      if (data.success) {
-        setNotifications(data.notifications || []);
-        setUnreadCount(data.unreadCount || 0);
+      const res = await cachedFetchJson<any>("/api/notifications", {
+        staleTimeMs: 45_000,
+        forceRefresh: force,
+        onRevalidate: (fresh) => {
+          if (fresh?.success) {
+            setNotifications(fresh.notifications || []);
+            setUnreadCount(fresh.unreadCount || 0);
+          }
+        },
+      });
+      if (res.data?.success) {
+        setNotifications(res.data.notifications || []);
+        setUnreadCount(res.data.unreadCount || 0);
       }
     } catch {
       // ignore
@@ -43,8 +55,12 @@ export function NotificationDropdown() {
   }, []);
 
   React.useEffect(() => {
-    fetchNotifs();
-    const interval = setInterval(fetchNotifs, 20000);
+    fetchNotifs(false);
+    const interval = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        fetchNotifs(true);
+      }
+    }, 60_000);
     return () => clearInterval(interval);
   }, [fetchNotifs]);
 
@@ -52,6 +68,7 @@ export function NotificationDropdown() {
     e.stopPropagation();
     try {
       await fetch(`/api/notifications/${id}/read`, { method: "POST" });
+      invalidateClientCache("/api/notifications");
       setNotifications((prev) =>
         prev.map((n) => (n.id === id ? { ...n, read: true } : n))
       );
@@ -68,6 +85,7 @@ export function NotificationDropdown() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "mark_all_read" }),
       });
+      invalidateClientCache("/api/notifications");
       setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
       setUnreadCount(0);
     } catch {

@@ -14,14 +14,35 @@ const navLinks = [
   { label: "How It Works", href: "/#how-it-works" },
 ];
 
-export function Navbar() {
+export interface NavbarProps {
+  initialAuth?: {
+    isLoggedIn: boolean;
+    role: string;
+  };
+}
+
+export function Navbar({ initialAuth }: NavbarProps) {
   const pathname = usePathname();
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
-  const [isLoggedIn, setIsLoggedIn] = React.useState(false);
-  const [authLoading, setAuthLoading] = React.useState(true);
-  const [userRole, setUserRole] = React.useState<string>("student");
+  const [isLoggedIn, setIsLoggedIn] = React.useState(initialAuth?.isLoggedIn ?? false);
+  const [authLoading, setAuthLoading] = React.useState(false);
+  const [userRole, setUserRole] = React.useState<string>(initialAuth?.role ?? "student");
+  const initialSyncedRef = React.useRef(Boolean(initialAuth));
 
   React.useEffect(() => {
+    if (initialAuth) {
+      setIsLoggedIn(initialAuth.isLoggedIn);
+      setUserRole(initialAuth.role || "student");
+      setAuthLoading(false);
+    }
+  }, [initialAuth]);
+
+  React.useEffect(() => {
+    if (initialSyncedRef.current) {
+      initialSyncedRef.current = false;
+      return;
+    }
+
     let isMounted = true;
     fetch("/api/auth/me", { cache: "no-store" })
       .then((res) => {

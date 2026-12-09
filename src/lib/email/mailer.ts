@@ -74,25 +74,28 @@ export async function sendAuthEmail(params: {
           htmlContent: params.html,
           textContent: params.text,
         }),
+        signal: AbortSignal.timeout(8000),
       });
 
-      if (!res.ok) {
-        const errText = await res.text().catch(() => "");
-        console.error(`[Mailer] Brevo API failed (${res.status}):`, errText);
-        return { sent: false, provider: "brevo" };
+      if (res.ok) {
+        return { sent: true, provider: "brevo" };
       }
 
-      return { sent: true, provider: "brevo" };
+      const errText = await res.text().catch(() => "");
+      console.error(`[Mailer] Brevo API failed (${res.status}):`, errText);
     } catch (err) {
       console.error("[Mailer] Error sending email via Brevo:", err);
-      return { sent: false, provider: "brevo" };
     }
   }
 
   // 2. Resend REST API fallback
   const resendKey = process.env.RESEND_API_KEY?.trim();
   if (hasValidKey(resendKey, "re_your_resend_api_key_here") && resendKey) {
-    const from = process.env.EMAIL_FROM?.trim() || "CareerLaunch <onboarding@resend.dev>";
+    const rawFrom = process.env.EMAIL_FROM?.trim() || "";
+    const from =
+      rawFrom && !/@(gmail|yahoo|outlook|hotmail)\.com>?$/i.test(rawFrom)
+        ? rawFrom
+        : "CareerLaunch <onboarding@resend.dev>";
     try {
       const res = await fetch("https://api.resend.com/emails", {
         method: "POST",
@@ -107,19 +110,24 @@ export async function sendAuthEmail(params: {
           html: params.html,
           text: params.text,
         }),
+        signal: AbortSignal.timeout(8000),
       });
 
-      if (!res.ok) {
-        const errText = await res.text().catch(() => "");
-        console.error(`[Mailer] Resend API failed (${res.status}):`, errText);
-        return { sent: false, provider: "resend" };
+      if (res.ok) {
+        return { sent: true, provider: "resend" };
       }
 
-      return { sent: true, provider: "resend" };
+      const errText = await res.text().catch(() => "");
+      console.error(`[Mailer] Resend API failed (${res.status}):`, errText);
+      return { sent: false, provider: "resend" };
     } catch (err) {
       console.error("[Mailer] Error sending email via Resend:", err);
       return { sent: false, provider: "resend" };
     }
+  }
+
+  if (hasValidKey(brevoKey, "xkeysib-your_brevo_api_key_here")) {
+    return { sent: false, provider: "brevo" };
   }
 
   // 3. Dev console fallback

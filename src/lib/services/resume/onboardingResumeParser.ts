@@ -178,7 +178,7 @@ export async function parseResumeTextForOnboarding(
   }
 
   try {
-    const groq = new Groq({ apiKey });
+    const groq = new Groq({ apiKey, timeout: 12000 });
     const candidateModels = Array.from(
       new Set(
         [

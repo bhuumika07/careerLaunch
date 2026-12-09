@@ -28,18 +28,43 @@ import {
 
 export { isRecommendable, normalizeLifecycleStatus };
 
-const RAW_OPPS_CACHE_TTL_MS = 60 * 1000;
-let rawOppsCache: { data: Opportunity[]; isFallback: boolean; expiresAt: number } | null = null;
+const RAW_OPPS_SOFT_TTL_MS = 2 * 60 * 1000;
+const RAW_OPPS_HARD_TTL_MS = 15 * 60 * 1000;
+const OPP_BY_ID_TTL_MS = 10 * 60 * 1000;
+
+const globalForOppQuery = globalThis as unknown as {
+  __clRawOppsCache?: {
+    data: Opportunity[];
+    isFallback: boolean;
+    softExpiresAt: number;
+    expiresAt: number;
+  } | null;
+  __clRawOppsInflight?: Promise<Opportunity[]> | null;
+  __clOppByIdCache?: Map<string, { data: any; expiresAt: number }>;
+};
 
 export function invalidateOpportunityCache(): void {
-  rawOppsCache = null;
+  globalForOppQuery.__clRawOppsCache = null;
+  globalForOppQuery.__clRawOppsInflight = null;
+  globalForOppQuery.__clOppByIdCache?.clear();
 }
+
+const oppByIdCache =
+  globalForOppQuery.__clOppByIdCache ?? (globalForOppQuery.__clOppByIdCache = new Map());
+
+let dbStoreCache: { data: any; mtimeMs: number } | null = null;
 
 function readDbStore(): any {
   try {
     const dbPath = path.resolve(process.cwd(), "src/data/db.json");
     if (fs.existsSync(dbPath)) {
-      return JSON.parse(fs.readFileSync(dbPath, "utf-8"));
+      const mtimeMs = fs.statSync(dbPath).mtimeMs;
+      if (dbStoreCache && dbStoreCache.mtimeMs === mtimeMs) {
+        return dbStoreCache.data;
+      }
+      const data = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
+      dbStoreCache = { data, mtimeMs };
+      return data;
     }
   } catch (e) {
     console.error("[opportunityQueryService] Failed reading db.json", e);
@@ -167,75 +192,106 @@ export class OpportunityQueryService {
    * seamlessly adapting any registered ConnectorOpportunity records.
    */
   async loadAllRawOpportunities(): Promise<Opportunity[]> {
-    if (rawOppsCache && rawOppsCache.expiresAt > Date.now()) {
-      this.lastLoadWasFallback = rawOppsCache.isFallback;
-      return rawOppsCache.data;
-    }
+    const cached = globalForOppQuery.__clRawOppsCache;
+    const now = Date.now();
 
-    let rawOpps: any[] = [];
-    this.lastLoadWasFallback = false;
+    const refresh = (): Promise<Opportunity[]> => {
+      if (globalForOppQuery.__clRawOppsInflight) {
+        return globalForOppQuery.__clRawOppsInflight;
+      }
 
-    // 1. Attempt PostgreSQL via Prisma
-    if (process.env.DATABASE_URL) {
-      try {
-        const { prisma } = await import("@/lib/prisma");
-        const dbOpps = await (prisma.opportunity as any).findMany({
-          include: { source: true },
-        });
+      const promise = (async () => {
+        let rawOpps: any[] = [];
+        let wasFallback = false;
 
-        const mappedDbOpps = (dbOpps || []).map((o: any) => {
-          const verifiedIso = o.lastCheckedAt
-            ? new Date(o.lastCheckedAt).toISOString()
-            : o.firstSeenAt
-            ? new Date(o.firstSeenAt).toISOString()
-            : new Date().toISOString();
-          return {
-            ...o,
-            org: o.organizationName || o.org || "Company",
-            employer: o.organizationName || o.employer || o.org || "Company",
-            skills: o.requiredSkills || o.skills || [],
-            deadline: o.applicationDeadline ? new Date(o.applicationDeadline).toISOString() : null,
-            location: o.locationCity
-              ? `${o.locationCity}${o.locationState ? `, ${o.locationState}` : ""}`
-              : o.locationCountry || "India",
-            status: o.lifecycleStatus === "removed" ? "closed" : o.lifecycleStatus || "active",
-            lastVerifiedDate: verifiedIso,
-            lastVerifiedAt: verifiedIso,
-            sourceName:
-              o.source?.name ||
-              (o.id?.startsWith("gh_in_") ? "Greenhouse" : o.id?.startsWith("adzuna_") ? "Adzuna" : "Direct"),
-          };
-        });
+        // 1. Attempt PostgreSQL via Prisma
+        if (process.env.DATABASE_URL) {
+          try {
+            const { prisma } = await import("@/lib/prisma");
+            const [dbOpps, connectorOpps] = await Promise.all([
+              (prisma.opportunity as any).findMany({
+                include: { source: true },
+              }),
+              (prisma as any).connectorOpportunity.findMany().catch(() => []),
+            ]);
 
-        // Also check if any ConnectorOpportunity records exist that need adapting
-        let connectorOpps: any[] = [];
-        try {
-          connectorOpps = await (prisma as any).connectorOpportunity.findMany();
-        } catch {
-          // Table may not have records yet
+            const mappedDbOpps = (dbOpps || []).map((o: any) => {
+              const verifiedIso = o.lastCheckedAt
+                ? new Date(o.lastCheckedAt).toISOString()
+                : o.firstSeenAt
+                ? new Date(o.firstSeenAt).toISOString()
+                : new Date().toISOString();
+              return {
+                ...o,
+                org: o.organizationName || o.org || "Company",
+                employer: o.organizationName || o.employer || o.org || "Company",
+                skills: o.requiredSkills || o.skills || [],
+                deadline: o.applicationDeadline ? new Date(o.applicationDeadline).toISOString() : null,
+                location: o.locationCity
+                  ? `${o.locationCity}${o.locationState ? `, ${o.locationState}` : ""}`
+                  : o.locationCountry || "India",
+                status: o.lifecycleStatus === "removed" ? "closed" : o.lifecycleStatus || "active",
+                lastVerifiedDate: verifiedIso,
+                lastVerifiedAt: verifiedIso,
+                sourceName:
+                  o.source?.name ||
+                  (o.id?.startsWith("gh_in_") ? "Greenhouse" : o.id?.startsWith("adzuna_") ? "Adzuna" : "Direct"),
+              };
+            });
+
+            const adaptedConnectors = (connectorOpps || []).map(adaptConnectorOpportunityToCanonical);
+            rawOpps = [...mappedDbOpps, ...adaptedConnectors];
+          } catch (err) {
+            console.warn("[OpportunityQueryService] Prisma load failed, falling back to db.json", err);
+          }
         }
 
-        const adaptedConnectors = connectorOpps.map(adaptConnectorOpportunityToCanonical);
-        rawOpps = [...mappedDbOpps, ...adaptedConnectors];
-      } catch (err) {
-        console.warn("[OpportunityQueryService] Prisma load failed, falling back to db.json", err);
-      }
-    }
+        // 2. Fallback to file-based store (src/data/db.json)
+        if (!rawOpps || rawOpps.length === 0) {
+          const db = readDbStore();
+          rawOpps = db.opportunities || [];
+          wasFallback = true;
+        }
 
-    // 2. Fallback to file-based store (src/data/db.json)
-    if (!rawOpps || rawOpps.length === 0) {
-      const db = readDbStore();
-      rawOpps = db.opportunities || [];
-      this.lastLoadWasFallback = true;
-    }
+        this.lastLoadWasFallback = wasFallback;
+        const doneNow = Date.now();
+        globalForOppQuery.__clRawOppsCache = {
+          data: rawOpps,
+          isFallback: wasFallback,
+          softExpiresAt: doneNow + RAW_OPPS_SOFT_TTL_MS,
+          expiresAt: doneNow + RAW_OPPS_HARD_TTL_MS,
+        };
 
-    rawOppsCache = {
-      data: rawOpps,
-      isFallback: this.lastLoadWasFallback,
-      expiresAt: Date.now() + RAW_OPPS_CACHE_TTL_MS,
+        // Pre-warm per-ID lookup cache for instant Skill Gap / Interview Prep / Detail loads
+        for (const opp of rawOpps) {
+          if (opp?.id) {
+            oppByIdCache.set(opp.id, {
+              data: opp,
+              expiresAt: doneNow + OPP_BY_ID_TTL_MS,
+            });
+          }
+        }
+
+        return rawOpps;
+      })().finally(() => {
+        if (globalForOppQuery.__clRawOppsInflight === promise) {
+          globalForOppQuery.__clRawOppsInflight = null;
+        }
+      });
+
+      globalForOppQuery.__clRawOppsInflight = promise;
+      return promise;
     };
 
-    return rawOpps;
+    if (cached && cached.expiresAt > now) {
+      this.lastLoadWasFallback = cached.isFallback;
+      if (cached.softExpiresAt <= now) {
+        refresh().catch(() => {});
+      }
+      return cached.data;
+    }
+
+    return refresh();
   }
 
   /**
@@ -295,39 +351,53 @@ export class OpportunityQueryService {
       const allOpps = await this.loadAllRawOpportunities();
       found = allOpps.find((o) => o.id === id) || null;
     } else {
-      // Fast local lookup first for file-backed / ingested opportunities (<1ms)
-      const db = readDbStore();
-      found = (db.opportunities || []).find((o: any) => o.id === id) || null;
+      const cached = oppByIdCache.get(id);
+      if (cached && cached.expiresAt > Date.now()) {
+        found = cached.data;
+      }
 
-      if (!found && process.env.DATABASE_URL) {
-        try {
-          const { prisma } = await import("@/lib/prisma");
-          const dbOpp = await (prisma.opportunity as any).findUnique({
-            where: { id },
-            include: { source: true },
-          });
-          if (dbOpp) {
-            found = {
-              ...dbOpp,
-              org: dbOpp.organizationName || dbOpp.org || "Company",
-              skills: dbOpp.requiredSkills || dbOpp.skills || [],
-              deadline: dbOpp.applicationDeadline ? new Date(dbOpp.applicationDeadline).toISOString() : null,
-              location: dbOpp.locationCity
-                ? `${dbOpp.locationCity}${dbOpp.locationState ? `, ${dbOpp.locationState}` : ""}`
-                : dbOpp.locationCountry || "India",
-              status: dbOpp.lifecycleStatus === "removed" ? "closed" : dbOpp.lifecycleStatus || "active",
-              lastVerifiedDate: dbOpp.lastCheckedAt ? new Date(dbOpp.lastCheckedAt).toISOString() : new Date().toISOString(),
-            };
-          } else {
-            const connOpp = await (prisma as any).connectorOpportunity?.findUnique?.({
+      if (!found) {
+        // Fast local lookup first for file-backed / ingested opportunities (<1ms)
+        const db = readDbStore();
+        found = (db.opportunities || []).find((o: any) => o.id === id) || null;
+
+        if (!found && process.env.DATABASE_URL) {
+          try {
+            const { prisma } = await import("@/lib/prisma");
+            const dbOpp = await (prisma.opportunity as any).findUnique({
               where: { id },
+              include: { source: true },
             });
-            if (connOpp) {
-              found = adaptConnectorOpportunityToCanonical(connOpp);
+            if (dbOpp) {
+              found = {
+                ...dbOpp,
+                org: dbOpp.organizationName || dbOpp.org || "Company",
+                skills: dbOpp.requiredSkills || dbOpp.skills || [],
+                deadline: dbOpp.applicationDeadline ? new Date(dbOpp.applicationDeadline).toISOString() : null,
+                location: dbOpp.locationCity
+                  ? `${dbOpp.locationCity}${dbOpp.locationState ? `, ${dbOpp.locationState}` : ""}`
+                  : dbOpp.locationCountry || "India",
+                status: dbOpp.lifecycleStatus === "removed" ? "closed" : dbOpp.lifecycleStatus || "active",
+                lastVerifiedDate: dbOpp.lastCheckedAt ? new Date(dbOpp.lastCheckedAt).toISOString() : new Date().toISOString(),
+              };
+            } else {
+              const connOpp = await (prisma as any).connectorOpportunity?.findUnique?.({
+                where: { id },
+              });
+              if (connOpp) {
+                found = adaptConnectorOpportunityToCanonical(connOpp);
+              }
             }
+          } catch {
+            // Ignore Prisma error when falling back
           }
-        } catch {
-          // Ignore Prisma error when falling back
+        }
+
+        if (found) {
+          oppByIdCache.set(id, {
+            data: found,
+            expiresAt: Date.now() + OPP_BY_ID_TTL_MS,
+          });
         }
       }
     }

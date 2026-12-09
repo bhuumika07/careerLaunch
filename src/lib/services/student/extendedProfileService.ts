@@ -474,25 +474,120 @@ export const StudentPreferenceInputSchema = z.object({
   openToRelocation: z.boolean().default(true),
 });
 
+let inMemoryTestDbStore: any = null;
+
 function readDbStore(): any {
-  try {
-    const dbPath = path.resolve(process.cwd(), "src/data/db.json");
-    if (fs.existsSync(dbPath)) {
-      return JSON.parse(fs.readFileSync(dbPath, "utf-8"));
+  if (process.env.NODE_TEST_CONTEXT) {
+    if (!inMemoryTestDbStore) {
+      inMemoryTestDbStore = { studentSkills: [], careerInterests: [], studentProjects: [], studentExperiences: [], studentPreferences: [] };
     }
+    return inMemoryTestDbStore;
+  }
+  const dbPath = path.resolve(process.cwd(), "src/data/db.json");
+  if (!fs.existsSync(dbPath)) {
+    return {};
+  }
+  try {
+    return JSON.parse(fs.readFileSync(dbPath, "utf-8"));
   } catch (err) {
     console.error("[extendedProfileService] Failed reading db.json", err);
+    return { __readFailed: true };
   }
-  return {};
 }
 
 function writeDbStore(data: any): void {
+  if (!data || data.__readFailed) return;
+  if (process.env.NODE_TEST_CONTEXT) {
+    inMemoryTestDbStore = data;
+    return;
+  }
   try {
     const dbPath = path.resolve(process.cwd(), "src/data/db.json");
-    fs.writeFileSync(dbPath, JSON.stringify(data, null, 2), "utf-8");
+    const tmpPath = `${dbPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+    fs.renameSync(tmpPath, dbPath);
   } catch (err) {
     console.error("[extendedProfileService] Failed writing db.json", err);
   }
+}
+
+const SKILL_CATALOG_TTL_MS = 30 * 60 * 1000;
+
+interface CachedSkillCatalog {
+  expiresAt: number;
+  byName: Map<string, { id: string; canonicalName: string; category: string | null }>;
+  byAlias: Map<string, { id: string; canonicalName: string; category: string | null }>;
+  validIds: Set<string>;
+}
+
+const globalForSkillCatalog = globalThis as unknown as {
+  __clSkillCatalogCache?: CachedSkillCatalog | null;
+  __clSkillCatalogInflight?: Promise<CachedSkillCatalog> | null;
+};
+
+export async function getCachedPrismaSkillCatalog(prisma: any): Promise<CachedSkillCatalog | null> {
+  const isRealPrisma = typeof prisma?.$disconnect === "function";
+  if (!isRealPrisma || !prisma?.skill?.findMany) return null;
+
+  const now = Date.now();
+  const cached = globalForSkillCatalog.__clSkillCatalogCache;
+  if (cached && cached.expiresAt > now) {
+    return cached;
+  }
+  if (globalForSkillCatalog.__clSkillCatalogInflight) {
+    return globalForSkillCatalog.__clSkillCatalogInflight;
+  }
+
+  const p = Promise.all([
+    prisma.skill
+      .findMany({ select: { id: true, canonicalName: true, category: true } })
+      .catch(() => []),
+    prisma.skillAlias?.findMany
+      ? prisma.skillAlias
+          .findMany({
+            select: {
+              alias: true,
+              skill: { select: { id: true, canonicalName: true, category: true } },
+            },
+          })
+          .catch(() => [])
+      : Promise.resolve([]),
+  ])
+    .then(([skillsRows, aliasRows]: [any[], any[]]) => {
+      const byName = new Map<string, { id: string; canonicalName: string; category: string | null }>();
+      const byAlias = new Map<string, { id: string; canonicalName: string; category: string | null }>();
+      const validIds = new Set<string>();
+
+      for (const s of skillsRows || []) {
+        if (!s?.id || !s?.canonicalName) continue;
+        const item = { id: s.id, canonicalName: s.canonicalName, category: s.category ?? null };
+        validIds.add(s.id);
+        byName.set(String(s.canonicalName).trim().toLowerCase(), item);
+      }
+      for (const a of aliasRows || []) {
+        if (!a?.alias || !a?.skill?.id) continue;
+        byAlias.set(String(a.alias).trim().toLowerCase(), {
+          id: a.skill.id,
+          canonicalName: a.skill.canonicalName,
+          category: a.skill.category ?? null,
+        });
+      }
+
+      const entry: CachedSkillCatalog = {
+        expiresAt: Date.now() + SKILL_CATALOG_TTL_MS,
+        byName,
+        byAlias,
+        validIds,
+      };
+      globalForSkillCatalog.__clSkillCatalogCache = entry;
+      return entry;
+    })
+    .finally(() => {
+      globalForSkillCatalog.__clSkillCatalogInflight = null;
+    });
+
+  globalForSkillCatalog.__clSkillCatalogInflight = p;
+  return p;
 }
 
 export class ExtendedProfileService {
@@ -537,14 +632,41 @@ export class ExtendedProfileService {
     const trimmed = skillName.trim();
     const lower = trimmed.toLowerCase();
 
-    // 1. Attempt Prisma query if available
+    // 1. Attempt Prisma lookup (cached in-memory for live Prisma, direct query for mock tests)
     const prisma = await this.getPrisma();
-    if (prisma?.skill) {
+    const catalog = await getCachedPrismaSkillCatalog(prisma);
+    if (catalog) {
+      const direct = catalog.byName.get(lower);
+      if (direct) {
+        return {
+          skillId: direct.id,
+          canonicalName: direct.canonicalName,
+          reviewStatus: "CONFIRMED",
+          category: direct.category,
+        };
+      }
+      const aliasHit = catalog.byAlias.get(lower);
+      if (aliasHit) {
+        return {
+          skillId: aliasHit.id,
+          canonicalName: aliasHit.canonicalName,
+          reviewStatus: "CONFIRMED",
+          category: aliasHit.category,
+        };
+      }
+    } else if (prisma?.skill) {
       try {
-        // Direct canonical name match
-        const direct = await prisma.skill.findFirst({
-          where: { canonicalName: { equals: trimmed, mode: "insensitive" } },
-        });
+        const [direct, aliasMatch] = await Promise.all([
+          prisma.skill.findFirst({
+            where: { canonicalName: { equals: trimmed, mode: "insensitive" } },
+          }),
+          prisma.skillAlias?.findFirst
+            ? prisma.skillAlias.findFirst({
+                where: { alias: { equals: lower, mode: "insensitive" } },
+                include: { skill: true },
+              })
+            : Promise.resolve(null),
+        ]);
         if (direct) {
           return {
             skillId: direct.id,
@@ -553,12 +675,6 @@ export class ExtendedProfileService {
             category: direct.category,
           };
         }
-
-        // Alias match
-        const aliasMatch = await prisma.skillAlias.findFirst({
-          where: { alias: { equals: lower, mode: "insensitive" } },
-          include: { skill: true },
-        });
         if (aliasMatch && aliasMatch.skill) {
           return {
             skillId: aliasMatch.skill.id,
@@ -604,11 +720,14 @@ export class ExtendedProfileService {
    */
   async addOrUpdateStudentSkill(
     userId: string,
-    rawInput: unknown
+    rawInput: unknown,
+    options?: { category?: "technical" | "non-technical" }
   ): Promise<StudentSkillDto> {
     const input = StudentSkillInputSchema.parse(rawInput);
-    const profile = await this.getStudentProfile(userId);
-    const resolved = await this.resolveSkill(input.name);
+    const [profile, resolved] = await Promise.all([
+      this.getStudentProfile(userId),
+      this.resolveSkill(input.name),
+    ]);
 
     // Invariant: Self-reported / student-entered skills can NEVER be VERIFIED
     let verificationState: "SELF_REPORTED" | "CONFIRMED" | "VERIFIED" = input.verificationState || "CONFIRMED";
@@ -625,60 +744,99 @@ export class ExtendedProfileService {
       try {
         // Ensure skillId actually exists in PostgreSQL Skill table to avoid FK violation
         let effectiveSkillId: string | null = resolved.skillId;
-        if (effectiveSkillId && prisma.skill?.findUnique) {
-          const existsInDb = await prisma.skill
-            .findUnique({ where: { id: effectiveSkillId } })
-            .catch(() => null);
-          if (!existsInDb) {
-            effectiveSkillId = null;
+        if (effectiveSkillId) {
+          const catalog = await getCachedPrismaSkillCatalog(prisma);
+          if (catalog) {
+            if (!catalog.validIds.has(effectiveSkillId)) effectiveSkillId = null;
+          } else if (prisma.skill?.findUnique) {
+            const existsInDb = await prisma.skill
+              .findUnique({ where: { id: effectiveSkillId } })
+              .catch(() => null);
+            if (!existsInDb) effectiveSkillId = null;
           }
         }
 
-        // Check for existing skill by skillId or rawSkillName
+        // Check for existing skill by skillId or rawSkillName (single query when live Prisma supports OR)
         let existing = null;
-        if (effectiveSkillId) {
+        const isRealPrisma = typeof prisma?.$disconnect === "function";
+        if (isRealPrisma && effectiveSkillId) {
           existing = await prisma.studentSkill.findFirst({
             where: {
               studentProfileId: profile.id,
-              skillId: effectiveSkillId,
+              OR: [
+                { skillId: effectiveSkillId },
+                { rawSkillName: { equals: resolved.canonicalName, mode: "insensitive" } },
+              ],
             },
           });
+        } else {
+          if (effectiveSkillId) {
+            existing = await prisma.studentSkill.findFirst({
+              where: {
+                studentProfileId: profile.id,
+                skillId: effectiveSkillId,
+              },
+            });
+          }
+          if (!existing) {
+            existing = await prisma.studentSkill.findFirst({
+              where: {
+                studentProfileId: profile.id,
+                rawSkillName: { equals: resolved.canonicalName, mode: "insensitive" },
+              },
+            });
+          }
         }
-        if (!existing) {
-          existing = await prisma.studentSkill.findFirst({
-            where: {
-              studentProfileId: profile.id,
-              rawSkillName: { equals: resolved.canonicalName, mode: "insensitive" },
-            },
-          });
-        }
+
+        const buildProfileUpdateData = (extraData: Record<string, any>) => {
+          const updateData: Record<string, any> = {
+            ...extraData,
+            profileVersion: { increment: 1 },
+          };
+          if (options?.category) {
+            const existingMeta =
+              profile.fieldMetadata && typeof profile.fieldMetadata === "object"
+                ? { ...(profile.fieldMetadata as Record<string, any>) }
+                : {};
+            const existingCategories =
+              existingMeta.skillCategories && typeof existingMeta.skillCategories === "object"
+                ? { ...(existingMeta.skillCategories as Record<string, string>) }
+                : {};
+            const savedKey = resolved.canonicalName.trim().toLowerCase();
+            const inputKey = input.name.trim().toLowerCase();
+            if (savedKey) existingCategories[savedKey] = options.category;
+            if (inputKey) existingCategories[inputKey] = options.category;
+            existingMeta.skillCategories = existingCategories;
+            updateData.fieldMetadata = existingMeta;
+          }
+          return updateData;
+        };
 
         if (existing) {
-          // Update existing without duplicate insertion
-          const updated = await prisma.studentSkill.update({
-            where: { id: existing.id },
-            data: {
-              skillId: effectiveSkillId ?? existing.skillId,
-              rawSkillName: resolved.canonicalName,
-              proficiency: input.proficiency ?? existing.proficiency,
-              yearsExperience: input.yearsExperience ?? existing.yearsExperience,
-              experienceMonths: expMonths ?? existing.experienceMonths,
-              source: input.source as any,
-              confirmed: input.confirmed,
-              reviewStatus: resolved.reviewStatus,
-              verificationState: verificationState as any,
-            },
-          });
-
-          // Bump profileVersion
-          if (prisma.studentProfile) {
-            await prisma.studentProfile
-              .update({
-                where: { id: profile.id },
-                data: { profileVersion: { increment: 1 } },
-              })
-              .catch(() => {});
-          }
+          const [updated] = await Promise.all([
+            prisma.studentSkill.update({
+              where: { id: existing.id },
+              data: {
+                skillId: effectiveSkillId ?? existing.skillId,
+                rawSkillName: resolved.canonicalName,
+                proficiency: input.proficiency ?? existing.proficiency,
+                yearsExperience: input.yearsExperience ?? existing.yearsExperience,
+                experienceMonths: expMonths ?? existing.experienceMonths,
+                source: input.source as any,
+                confirmed: input.confirmed,
+                reviewStatus: resolved.reviewStatus,
+                verificationState: verificationState as any,
+              },
+            }),
+            typeof prisma.studentProfile?.update === "function"
+              ? prisma.studentProfile
+                  .update({
+                    where: { id: profile.id },
+                    data: buildProfileUpdateData({}),
+                  })
+                  .catch(() => null)
+              : Promise.resolve(null),
+          ]);
 
           return {
             id: updated.id,
@@ -696,35 +854,34 @@ export class ExtendedProfileService {
           };
         }
 
-        // Insert new record
-        const created = await prisma.studentSkill.create({
-          data: {
-            studentProfileId: profile.id,
-            skillId: effectiveSkillId,
-            rawSkillName: resolved.canonicalName,
-            proficiency: input.proficiency,
-            yearsExperience: input.yearsExperience,
-            experienceMonths: expMonths,
-            source: input.source as any,
-            confirmed: input.confirmed,
-            reviewStatus: resolved.reviewStatus,
-            verificationState: verificationState as any,
-          },
-        });
-
-        // Bump profileVersion and advance onboardingStep
-        if (prisma.studentProfile) {
-          await prisma.studentProfile
-            .update({
-              where: { id: profile.id },
-              data: {
-                profileVersion: { increment: 1 },
-                onboardingStatus: "IN_PROGRESS",
-                onboardingStep: 4,
-              },
-            })
-            .catch(() => {});
-        }
+        // Insert new record + bump profileVersion / category metadata in parallel
+        const [created] = await Promise.all([
+          prisma.studentSkill.create({
+            data: {
+              studentProfileId: profile.id,
+              skillId: effectiveSkillId,
+              rawSkillName: resolved.canonicalName,
+              proficiency: input.proficiency,
+              yearsExperience: input.yearsExperience,
+              experienceMonths: expMonths,
+              source: input.source as any,
+              confirmed: input.confirmed,
+              reviewStatus: resolved.reviewStatus,
+              verificationState: verificationState as any,
+            },
+          }),
+          typeof prisma.studentProfile?.update === "function"
+            ? prisma.studentProfile
+                .update({
+                  where: { id: profile.id },
+                  data: buildProfileUpdateData({
+                    onboardingStatus: "IN_PROGRESS",
+                    onboardingStep: 4,
+                  }),
+                })
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
 
         return {
           id: created.id,

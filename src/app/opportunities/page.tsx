@@ -43,6 +43,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Opportunity } from "@/lib/db";
+import { cachedFetchJson, getCachedJsonSnapshot, invalidateClientCache } from "@/lib/client/fastCache";
 import { cn } from "@/lib/utils";
 
 // --- 4 Consolidated Student Dimensions ---
@@ -114,12 +115,28 @@ function OpportunitiesExplorerContent() {
   const initialDegree = searchParams.get("degreeLevel") || searchParams.get("degree") || "All";
   const initialQuery = searchParams.get("q") || "";
 
-  const [opportunities, setOpportunities] = React.useState<Opportunity[]>([]);
-  const [loading, setLoading] = React.useState(true);
+  const defaultUrl = `/api/opportunities?${[
+    initialQuery.trim() ? `q=${encodeURIComponent(initialQuery.trim())}` : "",
+    initialDomain !== "All" ? `domain=${encodeURIComponent(initialDomain)}` : "",
+    defaultPosition !== "All" ? `positionType=${encodeURIComponent(defaultPosition)}` : "",
+    initialGradYear !== "All" ? `graduatingYear=${encodeURIComponent(initialGradYear)}` : "",
+    initialDegree !== "All" ? `degreeLevel=${encodeURIComponent(initialDegree)}` : "",
+    "page=1",
+    "limit=20",
+  ]
+    .filter(Boolean)
+    .join("&")}`;
+  const initialOppSnap = getCachedJsonSnapshot<any>(defaultUrl);
+  const initialSavedSnap = getCachedJsonSnapshot<any>("/api/student/saved");
+
+  const [opportunities, setOpportunities] = React.useState<Opportunity[]>(
+    initialOppSnap?.opportunities || []
+  );
+  const [loading, setLoading] = React.useState(!initialOppSnap);
   const [error, setError] = React.useState<string | null>(null);
   const [currentPage, setCurrentPage] = React.useState(1);
-  const [totalCount, setTotalCount] = React.useState(0);
-  const [totalPages, setTotalPages] = React.useState(1);
+  const [totalCount, setTotalCount] = React.useState(initialOppSnap?.totalCount || 0);
+  const [totalPages, setTotalPages] = React.useState(initialOppSnap?.totalPages || 1);
 
   // The 4 Core Student Filter States
   const [searchQuery, setSearchQuery] = React.useState(initialQuery);
@@ -129,14 +146,22 @@ function OpportunitiesExplorerContent() {
   const [selectedGradYear, setSelectedGradYear] = React.useState(initialGradYear);
   const [selectedDegree, setSelectedDegree] = React.useState(initialDegree);
 
-  const [bookmarkedIds, setBookmarkedIds] = React.useState<Set<string>>(new Set());
+  const [bookmarkedIds, setBookmarkedIds] = React.useState<Set<string>>(() => {
+    const ids = new Set<string>();
+    if (initialSavedSnap?.success && Array.isArray(initialSavedSnap.saved)) {
+      for (const item of initialSavedSnap.saved) {
+        if (item?.opportunity?.id) ids.add(item.opportunity.id);
+      }
+    }
+    return ids;
+  });
 
-  // Hydrate bookmarked opportunity IDs from Supabase on mount
+  // Hydrate bookmarked opportunity IDs from Supabase on mount (with fast SWR cache)
   React.useEffect(() => {
     let mounted = true;
-    fetch("/api/student/saved", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
+    cachedFetchJson<any>("/api/student/saved", { staleTimeMs: 30_000 })
+      .then((res) => {
+        const data = res.data;
         if (!mounted || !data?.success || !Array.isArray(data.saved)) return;
         const ids = new Set<string>(
           data.saved.map((item: any) => item?.opportunity?.id).filter(Boolean)
@@ -162,28 +187,44 @@ function OpportunitiesExplorerContent() {
     return () => clearTimeout(timer);
   }, [searchQuery, debouncedSearchQuery]);
 
-  // Debounced/synced fetch across the 4 streamlined dimensions with AbortController
+  // Debounced/synced fetch across the 4 streamlined dimensions with client cache + AbortController
   const fetchOpportunities = React.useCallback(async (pageToFetch: number = currentPage) => {
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const reqId = ++requestIdRef.current;
 
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams();
-      if (debouncedSearchQuery.trim()) params.set("q", debouncedSearchQuery.trim());
-      if (selectedDomain !== "All") params.set("domain", selectedDomain);
-      if (selectedPosition !== "All") params.set("positionType", selectedPosition);
-      if (selectedGradYear !== "All") params.set("graduatingYear", selectedGradYear);
-      if (selectedDegree !== "All") params.set("degreeLevel", selectedDegree);
-      params.set("page", pageToFetch.toString());
-      params.set("limit", "20");
+    const params = new URLSearchParams();
+    if (debouncedSearchQuery.trim()) params.set("q", debouncedSearchQuery.trim());
+    if (selectedDomain !== "All") params.set("domain", selectedDomain);
+    if (selectedPosition !== "All") params.set("positionType", selectedPosition);
+    if (selectedGradYear !== "All") params.set("graduatingYear", selectedGradYear);
+    if (selectedDegree !== "All") params.set("degreeLevel", selectedDegree);
+    params.set("page", pageToFetch.toString());
+    params.set("limit", "20");
+    const reqUrl = `/api/opportunities?${params.toString()}`;
 
-      const res = await fetch(`/api/opportunities?${params.toString()}`, {
-        cache: "no-store",
-        signal: controller.signal,
+    const cached = getCachedJsonSnapshot<any>(reqUrl);
+    if (cached?.success) {
+      setOpportunities(cached.opportunities || []);
+      setTotalCount(cached.totalCount || 0);
+      setTotalPages(cached.totalPages || 1);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+    setError(null);
+
+    try {
+      const res = await cachedFetchJson<any>(reqUrl, {
+        staleTimeMs: 45_000,
+        ttlMs: 5 * 60 * 1000,
+        onRevalidate: (fresh) => {
+          if (reqId !== requestIdRef.current || !fresh?.success) return;
+          setOpportunities(fresh.opportunities || []);
+          setTotalCount(fresh.totalCount || 0);
+          setTotalPages(fresh.totalPages || 1);
+        },
       });
       if (reqId !== requestIdRef.current) return;
 
@@ -191,10 +232,8 @@ function OpportunitiesExplorerContent() {
         router.push("/login?redirect=" + encodeURIComponent(window.location.pathname + window.location.search));
         return;
       }
-      const data = await res.json();
-      if (reqId !== requestIdRef.current) return;
-
-      if (res.ok && data.success) {
+      const data = res.data;
+      if (res.ok && data?.success) {
         setOpportunities(data.opportunities || []);
         setTotalCount(data.totalCount || 0);
         setTotalPages(data.totalPages || 1);
@@ -248,6 +287,7 @@ function OpportunitiesExplorerContent() {
       const res = await fetch(`/api/opportunities/${id}/bookmark`, { method: "POST" });
       const data = await res.json();
       if (res.ok && data.success) {
+        invalidateClientCache("/api/student/saved");
         setBookmarkedIds((prev) => {
           const next = new Set(prev);
           if (data.bookmarked) next.add(id);

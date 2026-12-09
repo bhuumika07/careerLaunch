@@ -8,6 +8,8 @@ import {
   StudentPreferenceInputSchema,
 } from "@/lib/services/student/extendedProfileService";
 import { personalizedJsonResponse } from "@/lib/api/response";
+import { invalidateStudentDataCaches } from "@/lib/cache/serverCache";
+import { invalidateRecommendedCache } from "@/lib/services/matching/matchingService";
 
 export async function GET(req: NextRequest) {
   try {
@@ -33,6 +35,8 @@ export async function PUT(req: NextRequest) {
     }
 
     const preferences = await extendedProfileService.updatePreferences(user.id, validation.data);
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
     return personalizedJsonResponse({ success: true, preferences });
   } catch (error) {
     return handleAuthError(error);

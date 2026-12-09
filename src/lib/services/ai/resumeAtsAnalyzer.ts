@@ -1,9 +1,14 @@
 import { z } from "zod";
-import { callGroqJson, normalizeSkillKey } from "./skillGapAnalyzer";
+import {
+  buildNormalizedResumeTokens,
+  callGroqJson,
+  normalizeSkillKey,
+  resumeTextContainsSkill,
+} from "./skillGapAnalyzer";
 import type { StoredResumePayload } from "./resumeTextExtractor";
 
 const BulletRewriteSchema = z.object({
-  section: z.string().optional(),
+  section: z.string().nullish().transform((v) => v ?? undefined),
   original: z.string(),
   improved: z.string(),
   reason: z.string(),
@@ -11,12 +16,17 @@ const BulletRewriteSchema = z.object({
 
 const KeywordPlacementSchema = z.object({
   keyword: z.string(),
-  action: z.enum(["add_to_existing", "learn_first"]).default("learn_first"),
+  action: z
+    .string()
+    .nullish()
+    .transform((v): "add_to_existing" | "learn_first" =>
+      v && v.toLowerCase().includes("add") ? "add_to_existing" : "learn_first"
+    ),
   suggestion: z.string(),
 });
 
 const GroqAtsSchema = z.object({
-  summary: z.string().default(""),
+  summary: z.string().nullish().transform((v) => v ?? ""),
   bulletRewrites: z.array(BulletRewriteSchema).default([]),
   keywordPlacements: z.array(KeywordPlacementSchema).default([]),
   roleSpecificTips: z.array(z.string()).default([]),
@@ -27,6 +37,12 @@ export interface AtsHygieneCheck {
   label: string;
   passed: boolean;
   detail: string;
+}
+
+export interface AtsSectionStatus {
+  key: string;
+  label: string;
+  present: boolean;
 }
 
 export interface ResumeAtsAnalysisResult {
@@ -42,6 +58,7 @@ export interface ResumeAtsAnalysisResult {
   matchedKeywords: string[];
   missingRequiredKeywords: string[];
   missingPreferredKeywords: string[];
+  sectionsDetected: AtsSectionStatus[];
   hygieneChecks: AtsHygieneCheck[];
   summary: string;
   bulletRewrites: Array<{
@@ -63,70 +80,58 @@ interface CachedAtsEntry {
   result: ResumeAtsAnalysisResult;
 }
 
-const ATS_CACHE = new Map<string, CachedAtsEntry>();
+const globalForAts = globalThis as unknown as {
+  __clAtsCache?: Map<string, CachedAtsEntry>;
+  __clAtsInflight?: Map<string, Promise<ResumeAtsAnalysisResult>>;
+};
+const ATS_CACHE =
+  globalForAts.__clAtsCache ?? (globalForAts.__clAtsCache = new Map<string, CachedAtsEntry>());
+const ATS_INFLIGHT =
+  globalForAts.__clAtsInflight ??
+  (globalForAts.__clAtsInflight = new Map<string, Promise<ResumeAtsAnalysisResult>>());
 const ATS_CACHE_TTL_MS = 15 * 60 * 1000;
+const ATS_FALLBACK_TTL_MS = 15 * 1000;
 
-function resumeContainsSkill(resumeText: string, normalizedResumeTokens: Set<string>, skill: string): boolean {
-  const trimmed = skill.trim();
-  if (!trimmed) return false;
+function detectResumeSections(resumeText: string, metricCount: number): AtsSectionStatus[] {
+  const hasEmail = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.test(resumeText);
+  const hasProfileLink = /(github\.com|linkedin\.com|https?:\/\/)/i.test(resumeText);
+  const lower = resumeText.toLowerCase();
+  const hasEducation = /(education|university|college|b\.?tech|b\.?e\.?\b|b\.?sc|m\.?tech|degree|cgpa|gpa)/i.test(lower);
+  const hasExperience = /(experience|internship|intern\b|employment|work history)/i.test(lower);
+  const hasProjects = /(projects?|capstone|built\b|developed\b)/i.test(lower);
+  const hasSkills = /(skills|technologies|tech stack|technical competencies|tools)/i.test(lower);
 
-  const normalizedKey = normalizeSkillKey(trimmed);
-  if (normalizedKey) {
-    if (normalizedResumeTokens.has(normalizedKey)) {
-      return true;
-    }
-    if (normalizedKey.length >= 6) {
-      for (const token of normalizedResumeTokens) {
-        if (token.length >= 6 && (token.includes(normalizedKey) || normalizedKey.includes(token))) {
-          return true;
-        }
-      }
-    }
-  }
-
-  const lowerResume = resumeText.toLowerCase();
-  const lowerSkill = trimmed.toLowerCase();
-  if (lowerSkill.length <= 4) {
-    const escaped = lowerSkill.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i").test(lowerResume);
-  }
-  return lowerResume.includes(lowerSkill);
+  return [
+    { key: "email", label: "Contact Email", present: hasEmail },
+    { key: "links", label: "GitHub / LinkedIn", present: hasProfileLink },
+    { key: "education", label: "Education", present: hasEducation },
+    { key: "skills", label: "Skills Section", present: hasSkills },
+    { key: "projects", label: "Projects", present: hasProjects },
+    { key: "experience", label: "Experience", present: hasExperience },
+    { key: "metrics", label: "Metrics (%/Scale)", present: metricCount >= 2 },
+  ];
 }
 
-function buildNormalizedTokenSet(text: string): Set<string> {
-  const tokens = new Set<string>();
-  const words = text.split(/[\s,;|/()[\]{}]+/).filter(Boolean);
-  for (let i = 0; i < words.length; i++) {
-    const key = normalizeSkillKey(words[i]);
-    if (key) tokens.add(key);
-    if (i < words.length - 1) {
-      const bigram = normalizeSkillKey(`${words[i]} ${words[i + 1]}`);
-      if (bigram) tokens.add(bigram);
-    }
-    if (i < words.length - 2) {
-      const trigram = normalizeSkillKey(`${words[i]} ${words[i + 1]} ${words[i + 2]}`);
-      if (trigram) tokens.add(trigram);
-    }
-  }
-  return tokens;
-}
-
-function runHygieneChecks(resumeText: string, wordCount: number): AtsHygieneCheck[] {
+function runHygieneChecks(resumeText: string, wordCount: number): {
+  hygieneChecks: AtsHygieneCheck[];
+  sectionsDetected: AtsSectionStatus[];
+} {
   const hasEmail = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.test(resumeText);
   const hasProfileLink = /(github\.com|linkedin\.com|https?:\/\/)/i.test(resumeText);
 
   const metricMatches =
     resumeText.match(
-      /(?:\$\d+(?:\.\d+)?[km]?|\b\d+(?:\.\d+)?\+?\s*(?:%|ms|s|x|k|m|users|requests|projects|hours|days|students|clients|records|tests|problems|apis|endpoints)\b)/gi
+      /(?:[$₹]\s*\d+(?:\.\d+)?[kmb]?|\b\d+(?:\.\d+)?\+?\s*%|\b\d+(?:\.\d+)?\+?\s*(?:ms|s|x|k|m|users|requests|projects|hours|days|students|clients|records|tests|problems|apis|endpoints|commits)\b)/gi
     ) || [];
 
+  const sectionsDetected = detectResumeSections(resumeText, metricMatches.length);
   const lower = resumeText.toLowerCase();
   const hasSections =
     /(experience|internship|projects?)/i.test(lower) &&
-    /(education|university|college|b\.?tech|b\.?e|degree)/i.test(lower) &&
-    /(skills|technologies|tech stack)/i.test(lower);
+    /(education|university|college|b\.?tech|b\.?e\.?\b|degree)/i.test(lower) &&
+    /(skills|technologies|tech stack|competencies)/i.test(lower);
 
-  const goodLength = wordCount >= 200 && wordCount <= 900;
+  const goodLength = wordCount >= 180 && wordCount <= 950;
 
   const weakPhraseMatches =
     resumeText.match(/\b(?:responsible for|worked on|helped with|assisted in)\b/gi) || [];
@@ -135,81 +140,129 @@ function runHygieneChecks(resumeText: string, wordCount: number): AtsHygieneChec
     .map((l) => l.trim())
     .filter(Boolean);
   const tinyLines = lines.filter((l) => l.split(/\s+/).length <= 2).length;
-  const highFragmentation = lines.length >= 15 && tinyLines / lines.length > 0.5;
-  const cleanFormattingAndVerbs = weakPhraseMatches.length <= 1 && !highFragmentation;
+  const highFragmentation = lines.length >= 25 && tinyLines / lines.length > 0.72;
+  const cleanFormattingAndVerbs = weakPhraseMatches.length <= 2 && !highFragmentation;
 
-  return [
-    {
-      id: "contact_links",
-      label: "Contact & Portfolio Links",
-      passed: hasEmail && hasProfileLink,
-      detail:
-        hasEmail && hasProfileLink
-          ? "Email and GitHub/LinkedIn/portfolio URL detected."
-          : "Include both a clear email address and clickable GitHub/LinkedIn links.",
-    },
-    {
-      id: "quantified_impact",
-      label: "Quantified Impact & Metrics",
-      passed: metricMatches.length >= 2,
-      detail:
-        metricMatches.length >= 2
-          ? `Found ${metricMatches.length} quantified metrics (%, latency, scale, etc.).`
-          : "Add measurable outcomes (e.g., 'reduced latency by 35%' or 'served 2k+ requests').",
-    },
-    {
-      id: "core_sections",
-      label: "Standard ATS Sections",
-      passed: hasSections,
-      detail: hasSections
-        ? "Education, Skills, and Experience/Projects headings are present."
-        : "Use standard headings: Education, Skills, Experience, and Projects.",
-    },
-    {
-      id: "length_balance",
-      label: "One-Page Word Balance",
-      passed: goodLength,
-      detail: goodLength
-        ? `Good density (${wordCount} words — ideal 1-page range).`
-        : wordCount < 200
-        ? `Too brief (${wordCount} words). Expand project impact and technical stack details.`
-        : `Long resume (${wordCount} words). Trim older bullets to stay crisp and scannable.`,
-    },
-    {
-      id: "verbs_parsability",
-      label: "Action Verbs & Layout Parsability",
-      passed: cleanFormattingAndVerbs,
-      detail: cleanFormattingAndVerbs
-        ? "Clean single-flow text extraction with strong action-oriented phrasing."
-        : highFragmentation
-        ? "Extracted text is heavily fragmented (often caused by multi-column tables/text boxes). Use a clean single-column layout."
-        : `Found ${weakPhraseMatches.length} passive phrases ("worked on", "responsible for"). Replace with strong action verbs (Built, Engineered, Automated).`,
-    },
-  ];
+  return {
+    sectionsDetected,
+    hygieneChecks: [
+      {
+        id: "contact_links",
+        label: "Contact & Portfolio Links",
+        passed: hasEmail && hasProfileLink,
+        detail:
+          hasEmail && hasProfileLink
+            ? "Email and GitHub/LinkedIn/portfolio URL detected."
+            : "Include both a clear email address and clickable GitHub/LinkedIn links.",
+      },
+      {
+        id: "quantified_impact",
+        label: "Quantified Impact & Metrics",
+        passed: metricMatches.length >= 2,
+        detail:
+          metricMatches.length >= 2
+            ? `Found ${metricMatches.length} quantified metrics (%, latency, scale, etc.).`
+            : "Add measurable outcomes (e.g., 'reduced latency by 35%' or 'served 2k+ requests').",
+      },
+      {
+        id: "core_sections",
+        label: "Standard ATS Sections",
+        passed: hasSections,
+        detail: hasSections
+          ? "Education, Skills, and Experience/Projects headings are present."
+          : "Use standard headings: Education, Skills, Experience, and Projects.",
+      },
+      {
+        id: "length_balance",
+        label: "One-Page Word Balance",
+        passed: goodLength,
+        detail: goodLength
+          ? `Good density (${wordCount} words — ideal 1-page range).`
+          : wordCount < 180
+          ? `Too brief (${wordCount} words). Expand project impact and technical stack details.`
+          : `Long resume (${wordCount} words). Trim older bullets to stay crisp and scannable.`,
+      },
+      {
+        id: "verbs_parsability",
+        label: "Action Verbs & Layout Parsability",
+        passed: cleanFormattingAndVerbs,
+        detail: cleanFormattingAndVerbs
+          ? "Clean single-flow text extraction with strong action-oriented phrasing."
+          : highFragmentation
+          ? "Extracted text appears heavily fragmented (often caused by multi-column tables/text boxes). Use a clean single-column layout."
+          : `Found ${weakPhraseMatches.length} passive phrases ("worked on", "responsible for"). Replace with strong action verbs (Built, Engineered, Automated).`,
+      },
+    ],
+  };
+}
+
+function extractRealBulletLines(resumeText: string): string[] {
+  const candidates = resumeText
+    .split(/\r?\n|•|▪|◦/)
+    .map((line) => line.replace(/^[-*–—\s]+/, "").trim())
+    .filter((line) => {
+      if (line.length < 32 || line.length > 180) return false;
+      if (/@|linkedin\.com|github\.com|http/i.test(line) && line.split(/\s+/).length < 7) return false;
+      return /\s/.test(line);
+    });
+
+  // Prefer lines with passive wording or missing numeric metrics for improvement suggestions
+  return candidates
+    .sort((a, b) => {
+      const aWeak = /\b(?:worked on|responsible for|helped|built a|created a|made)\b/i.test(a) ? 2 : 0;
+      const bWeak = /\b(?:worked on|responsible for|helped|built a|created a|made)\b/i.test(b) ? 2 : 0;
+      const aNoNum = /\d/.test(a) ? 0 : 1;
+      const bNoNum = /\d/.test(b) ? 0 : 1;
+      return bWeak + bNoNum - (aWeak + aNoNum);
+    })
+    .slice(0, 2);
 }
 
 function buildDeterministicRewrites(
   missingKeywords: string[],
-  jobTitle: string
+  jobTitle: string,
+  resumeText: string
 ): ResumeAtsAnalysisResult["bulletRewrites"] {
+  const realLines = extractRealBulletLines(resumeText);
   const topMissing = missingKeywords.slice(0, 3);
   const rewrites: ResumeAtsAnalysisResult["bulletRewrites"] = [];
 
-  if (topMissing.length > 0) {
+  if (realLines[0]) {
+    const cleanedLine = realLines[0].replace(/\.$/, "");
+    rewrites.push({
+      section: "From Your Resume",
+      original: realLines[0],
+      improved:
+        topMissing.length > 0
+          ? `Engineered ${cleanedLine.charAt(0).toLowerCase() + cleanedLine.slice(1)} incorporating ${topMissing.slice(0, 2).join(" & ")}, achieving [X%] faster execution across [N+] users.`
+          : `Engineered and optimized ${cleanedLine.charAt(0).toLowerCase() + cleanedLine.slice(1)}, delivering measurable [X%] latency/throughput improvement.`,
+      reason: `Upgrades your actual resume line with a strong engineering verb, ${topMissing.length > 0 ? `missing keywords (${topMissing.slice(0, 2).join(", ")}), ` : ""}and quantified impact placeholders.`,
+    });
+  } else if (topMissing.length > 0) {
     rewrites.push({
       section: "Projects / Experience",
       original: "Built a web application using modern technologies for my college project.",
       improved: `Engineered a full-stack application using ${topMissing.slice(0, 2).join(" and ")}, improving response latency by [X%] across [N+] requests.`,
-      reason: `Replaces generic phrasing with an action verb, metric placeholders (fill in your real numbers), and target keywords (${topMissing.slice(0, 2).join(", ")}).`,
+      reason: `Replaces generic phrasing with an action verb, metric placeholders, and target keywords (${topMissing.slice(0, 2).join(", ")}).`,
     });
   }
 
-  rewrites.push({
-    section: "Experience / Teamwork",
-    original: "Worked with team members to test and deploy backend features.",
-    improved: `Collaborated across engineering and product teams to build, test, and ship ${jobTitle}-aligned features with automated checks and clean documentation.`,
-    reason: "Replaces passive phrasing ('Worked with') with ownership and engineering rigor expected by ATS and recruiters.",
-  });
+  if (realLines[1]) {
+    const cleanedSecond = realLines[1].replace(/\.$/, "");
+    rewrites.push({
+      section: "Impact & Ownership",
+      original: realLines[1],
+      improved: `Designed, tested, and shipped ${cleanedSecond.charAt(0).toLowerCase() + cleanedSecond.slice(1)} aligned with ${jobTitle} reliability and scale benchmarks ([N+] test cases / [X%] uptime).`,
+      reason: "Highlights ownership, verification rigor, and concrete scope expected by ATS and hiring managers.",
+    });
+  } else {
+    rewrites.push({
+      section: "Experience / Teamwork",
+      original: "Worked with team members to test and deploy backend features.",
+      improved: `Collaborated across engineering and product teams to build, test, and ship ${jobTitle}-aligned features with automated checks and clean documentation.`,
+      reason: "Replaces passive phrasing ('Worked with') with ownership and engineering rigor expected by ATS and recruiters.",
+    });
+  }
 
   return rewrites;
 }
@@ -232,21 +285,35 @@ export async function analyzeResumeAts(params: {
   resumeText: string;
   wordCount: number;
   extractor: "pdf" | "docx" | "text";
+  mode?: "fast" | "full";
+  forceRefresh?: boolean;
 }): Promise<ResumeAtsAnalysisResult> {
-  const { userId, opportunity, resumeMeta, resumeText, wordCount, extractor } = params;
-  const cacheKey = `v2:${userId}:${opportunity.id}:${resumeMeta.uploadedAt || resumeMeta.fileName}`;
-  const cached = ATS_CACHE.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.result;
+  const {
+    userId,
+    opportunity,
+    resumeMeta,
+    resumeText,
+    wordCount,
+    extractor,
+    mode = "full",
+    forceRefresh = false,
+  } = params;
+  const cacheKey = `v3:${userId}:${opportunity.id}:${resumeMeta.uploadedAt || resumeMeta.fileName}`;
+
+  if (!forceRefresh) {
+    const cached = ATS_CACHE.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() && (mode === "fast" || cached.result.poweredBy === "groq")) {
+      return cached.result;
+    }
   }
 
-  const normalizedTokens = buildNormalizedTokenSet(resumeText);
+  const normalizedTokens = buildNormalizedResumeTokens(resumeText);
   const matchedKeywords: string[] = [];
   const missingRequiredKeywords: string[] = [];
   const missingPreferredKeywords: string[] = [];
 
   for (const skill of opportunity.requiredSkills) {
-    if (resumeContainsSkill(resumeText, normalizedTokens, skill)) {
+    if (resumeTextContainsSkill(resumeText, normalizedTokens, skill)) {
       matchedKeywords.push(skill);
     } else {
       missingRequiredKeywords.push(skill);
@@ -254,7 +321,7 @@ export async function analyzeResumeAts(params: {
   }
 
   for (const skill of opportunity.preferredSkills) {
-    if (resumeContainsSkill(resumeText, normalizedTokens, skill)) {
+    if (resumeTextContainsSkill(resumeText, normalizedTokens, skill)) {
       if (!matchedKeywords.some((m) => normalizeSkillKey(m) === normalizeSkillKey(skill))) {
         matchedKeywords.push(skill);
       }
@@ -272,22 +339,23 @@ export async function analyzeResumeAts(params: {
   const weightedMatched = reqMatched * 2 + prefMatched;
   const keywordMatchRate = weightedTotal > 0 ? Math.round((weightedMatched / weightedTotal) * 100) : 70;
 
-  const hygieneChecks = runHygieneChecks(resumeText, wordCount);
+  const { hygieneChecks, sectionsDetected } = runHygieneChecks(resumeText, wordCount);
   const passedHygiene = hygieneChecks.filter((c) => c.passed).length;
   const hygieneScore = Math.round((passedHygiene / hygieneChecks.length) * 30);
   const atsScore = Math.min(100, Math.max(0, Math.round(keywordMatchRate * 0.7 + hygieneScore)));
 
-  let poweredBy: "groq" | "deterministic" = "deterministic";
-  let summary =
+  const summary =
     keywordMatchRate >= 75
-      ? `Your resume covers ${keywordMatchRate}% of the weighted keywords for ${opportunity.title} at ${opportunity.org}. Focus on tightening quantified bullet points.`
-      : `Your resume currently matches ${keywordMatchRate}% of the weighted keywords for ${opportunity.title} at ${opportunity.org}. Adding missing required skills into project/experience bullets will improve ATS ranking.`;
-  let bulletRewrites = buildDeterministicRewrites(
+      ? `Your resume covers ${keywordMatchRate}% of weighted role keywords for ${opportunity.title} at ${opportunity.org}. Focus on tightening quantified impact bullets.`
+      : `Your resume currently matches ${keywordMatchRate}% of weighted keywords for ${opportunity.title} at ${opportunity.org}. Add proof-backed required keywords to Projects/Experience to boost ATS ranking.`;
+
+  const bulletRewrites = buildDeterministicRewrites(
     [...missingRequiredKeywords, ...missingPreferredKeywords],
-    opportunity.title
+    opportunity.title,
+    resumeText
   );
-  let keywordPlacements: ResumeAtsAnalysisResult["keywordPlacements"] = [
-    ...missingRequiredKeywords.slice(0, 3).map((kw) => ({
+  const keywordPlacements: ResumeAtsAnalysisResult["keywordPlacements"] = [
+    ...missingRequiredKeywords.slice(0, 4).map((kw) => ({
       keyword: kw,
       action: "learn_first" as const,
       suggestion: `Only add "${kw}" to your resume after building or contributing to a concrete project/task using it.`,
@@ -298,7 +366,7 @@ export async function analyzeResumeAts(params: {
       suggestion: `Bonus keyword for ${opportunity.title}: showcase "${kw}" in a project bullet if you have hands-on experience.`,
     })),
   ];
-  let roleSpecificTips = [
+  const roleSpecificTips = [
     missingRequiredKeywords.length > 0
       ? `Weave ${missingRequiredKeywords.slice(0, 4).join(", ")} naturally into your Projects or Experience bullets where you have hands-on work.`
       : "All core required keywords are present—prioritize putting your strongest matching project near the top.",
@@ -306,66 +374,9 @@ export async function analyzeResumeAts(params: {
     "Ensure your resume uses plain single-column text formatting so ATS parsers read all headings cleanly.",
   ];
 
-  const cleanJobDesc = (opportunity.description || "")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 3600);
-
-  try {
-    const systemPrompt = `You are a sharp, honest senior technical recruiter and ATS optimization coach.
-Compare the candidate's resume text against the target job and return ONLY valid JSON:
-{
-  "summary": string (2 concise sentences assessing real ATS fit, strengths, and top priority),
-  "bulletRewrites": [
-    {
-      "section": string (e.g., "Experience · Nielsen" or "Project · CareerLaunch"),
-      "original": string (quote an actual weak/generic line from the candidate's resume),
-      "improved": string (stronger ATS-optimized rewrite with action verb and relevant keywords ONLY if truthful to that project/role — NEVER invent fake numbers; use [X%] or [N+] placeholders if the resume lacks a metric),
-      "reason": string (1 short sentence explaining why this improves ATS & recruiter impact)
-    }
-  ] (2 to 3 items),
-  "keywordPlacements": [
-    {
-      "keyword": string (one of the missing required/preferred keywords),
-      "action": "add_to_existing" | "learn_first",
-      "suggestion": string (if "add_to_existing", name the exact resume project/experience where it belongs honestly; if "learn_first", advise NOT to fake it and suggest how to gain proof first)
-    }
-  ] (up to 5 items covering the top missing keywords),
-  "roleSpecificTips": string[] (3 to 4 concrete, role-specific resume edits referencing actual resume sections)
-}`;
-
-    const userPrompt = `TARGET ROLE: ${opportunity.title} at ${opportunity.org}
-REQUIRED SKILLS: ${opportunity.requiredSkills.join(", ") || "None listed"}
-PREFERRED SKILLS: ${opportunity.preferredSkills.join(", ") || "None listed"}
-MATCHED KEYWORDS: ${matchedKeywords.join(", ") || "None"}
-MISSING REQUIRED KEYWORDS: ${missingRequiredKeywords.join(", ") || "None"}
-MISSING PREFERRED KEYWORDS: ${missingPreferredKeywords.join(", ") || "None"}
-
-JOB DESCRIPTION:
-${cleanJobDesc || "No detailed description provided."}
-
-CANDIDATE RESUME TEXT (${wordCount} words):
-${resumeText.slice(0, 3800)}`;
-
-    const raw = await callGroqJson(systemPrompt, userPrompt);
-    if (raw) {
-      const parsed = GroqAtsSchema.safeParse(JSON.parse(raw));
-      if (parsed.success) {
-        poweredBy = "groq";
-        if (parsed.data.summary.trim()) summary = parsed.data.summary.trim();
-        if (parsed.data.bulletRewrites.length > 0) bulletRewrites = parsed.data.bulletRewrites.slice(0, 3);
-        if (parsed.data.keywordPlacements.length > 0) keywordPlacements = parsed.data.keywordPlacements.slice(0, 5);
-        if (parsed.data.roleSpecificTips.length > 0) roleSpecificTips = parsed.data.roleSpecificTips.slice(0, 4);
-      }
-    }
-  } catch (err: unknown) {
-    console.warn("[ResumeAtsAnalyzer] Groq fallback used:", err instanceof Error ? err.message : err);
-  }
-
-  const result: ResumeAtsAnalysisResult = {
+  const deterministicResult: ResumeAtsAnalysisResult = {
     atsScore,
-    poweredBy,
+    poweredBy: "deterministic",
     resumeMeta: {
       fileName: resumeMeta.fileName,
       uploadedAt: resumeMeta.uploadedAt,
@@ -376,6 +387,7 @@ ${resumeText.slice(0, 3800)}`;
     matchedKeywords,
     missingRequiredKeywords,
     missingPreferredKeywords,
+    sectionsDetected,
     hygieneChecks,
     summary,
     bulletRewrites,
@@ -383,10 +395,96 @@ ${resumeText.slice(0, 3800)}`;
     roleSpecificTips,
   };
 
-  ATS_CACHE.set(cacheKey, {
-    expiresAt: Date.now() + ATS_CACHE_TTL_MS,
-    result,
+  if (mode === "fast") {
+    return deterministicResult;
+  }
+
+  const inflightKey = forceRefresh ? `${cacheKey}::refresh` : cacheKey;
+  const existingInflight = ATS_INFLIGHT.get(inflightKey);
+  if (existingInflight) {
+    return existingInflight;
+  }
+
+  const aiPromise = (async (): Promise<ResumeAtsAnalysisResult> => {
+    let aiPoweredBy: "groq" | "deterministic" = "deterministic";
+    let aiSummary = summary;
+    let aiRewrites = bulletRewrites;
+    let aiPlacements = keywordPlacements;
+    let aiTips = roleSpecificTips;
+
+    const cleanJobDesc = (opportunity.description || "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 2400);
+
+    try {
+      const systemPrompt = `You are a sharp, honest senior technical recruiter and ATS optimization coach.
+Compare the candidate's resume text against the target job and return ONLY valid JSON:
+{
+  "summary": string (2 concise sentences assessing real ATS fit and #1 priority),
+  "bulletRewrites": [
+    {
+      "section": string,
+      "original": string (quote an actual weak/generic line from the resume),
+      "improved": string (stronger ATS-optimized rewrite with action verb & truthful keywords; use [X%] or [N+] if metric is absent),
+      "reason": string (1 short sentence explaining why this works)
+    }
+  ] (2 to 3 items),
+  "keywordPlacements": [
+    {
+      "keyword": string,
+      "action": "add_to_existing" | "learn_first",
+      "suggestion": string (exact resume project/experience if truthful, else advise gaining proof first)
+    }
+  ] (up to 5 items for missing keywords),
+  "roleSpecificTips": string[] (3 concrete edits referencing actual resume sections)
+}`;
+
+      const userPrompt = `TARGET ROLE: ${opportunity.title} at ${opportunity.org}
+REQUIRED: ${opportunity.requiredSkills.join(", ") || "None"} | PREFERRED: ${opportunity.preferredSkills.join(", ") || "None"}
+MATCHED: ${matchedKeywords.join(", ") || "None"}
+MISSING REQUIRED: ${missingRequiredKeywords.join(", ") || "None"}
+MISSING PREFERRED: ${missingPreferredKeywords.join(", ") || "None"}
+JOB DESCRIPTION: ${cleanJobDesc || "No detailed description."}
+RESUME TEXT (${wordCount} words): ${resumeText.slice(0, 2800)}`;
+
+      const raw = await callGroqJson(systemPrompt, userPrompt, { maxTokens: 1150 });
+      if (raw) {
+        const parsed = GroqAtsSchema.safeParse(JSON.parse(raw));
+        if (parsed.success) {
+          aiPoweredBy = "groq";
+          if (parsed.data.summary.trim()) aiSummary = parsed.data.summary.trim();
+          if (parsed.data.bulletRewrites.length > 0) aiRewrites = parsed.data.bulletRewrites.slice(0, 3);
+          if (parsed.data.keywordPlacements.length > 0) aiPlacements = parsed.data.keywordPlacements.slice(0, 5);
+          if (parsed.data.roleSpecificTips.length > 0) aiTips = parsed.data.roleSpecificTips.slice(0, 4);
+        }
+      }
+    } catch (err: unknown) {
+      console.warn("[ResumeAtsAnalyzer] Groq fallback used:", err instanceof Error ? err.message : err);
+    }
+
+    const result: ResumeAtsAnalysisResult = {
+      ...deterministicResult,
+      poweredBy: aiPoweredBy,
+      summary: aiSummary,
+      bulletRewrites: aiRewrites,
+      keywordPlacements: aiPlacements,
+      roleSpecificTips: aiTips,
+    };
+
+    ATS_CACHE.set(cacheKey, {
+      expiresAt: Date.now() + (result.poweredBy === "groq" ? ATS_CACHE_TTL_MS : ATS_FALLBACK_TTL_MS),
+      result,
+    });
+
+    return result;
+  })().finally(() => {
+    if (ATS_INFLIGHT.get(inflightKey) === aiPromise) {
+      ATS_INFLIGHT.delete(inflightKey);
+    }
   });
 
-  return result;
+  ATS_INFLIGHT.set(inflightKey, aiPromise);
+  return aiPromise;
 }

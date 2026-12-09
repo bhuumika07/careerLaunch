@@ -8,6 +8,8 @@ import {
   CareerInterestsPayloadSchema,
 } from "@/lib/services/student/extendedProfileService";
 import { personalizedJsonResponse } from "@/lib/api/response";
+import { invalidateStudentDataCaches } from "@/lib/cache/serverCache";
+import { invalidateRecommendedCache } from "@/lib/services/matching/matchingService";
 
 /**
  * GET /api/student/career-interests
@@ -54,6 +56,9 @@ export async function PUT(req: NextRequest) {
       user.id,
       validation.data
     );
+
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
 
     return personalizedJsonResponse({
       success: true,

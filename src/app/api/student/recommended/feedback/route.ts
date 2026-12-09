@@ -1,7 +1,7 @@
 // src/app/api/student/recommended/feedback/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { requireRole, handleAuthError } from "@/lib/auth-guard";
-import { matchingService, type MatchFeedbackType } from "@/lib/services/matching/matchingService";
+import { matchingService, invalidateRecommendedCache, type MatchFeedbackType } from "@/lib/services/matching/matchingService";
 import { z } from "zod";
 
 const FeedbackPayloadSchema = z.object({
@@ -44,6 +44,7 @@ export async function POST(req: NextRequest) {
       feedbackType as MatchFeedbackType,
       comment
     );
+    invalidateRecommendedCache(user.id);
 
     return NextResponse.json({
       success: true,

@@ -8,6 +8,8 @@ import { resumeSyncService, ParsedFieldReviewItem } from "@/lib/services/student
 import { profileService } from "@/lib/services/student/profileService";
 import { getStudentResumeById, getStudentResumeVersionById } from "@/lib/dal/student-resume.dal";
 import { personalizedJsonResponse } from "@/lib/api/response";
+import { invalidateStudentDataCaches } from "@/lib/cache/serverCache";
+import { invalidateRecommendedCache } from "@/lib/services/matching/matchingService";
 
 // POST /api/resume/[id]/import - Merge explicitly approved fields into profile via resumeSyncService
 export async function POST(
@@ -93,6 +95,8 @@ export async function POST(
       resumeVersionId: id,
       reviews,
     });
+    invalidateStudentDataCaches(user.id);
+    invalidateRecommendedCache(user.id);
 
     let updatedProfile = null;
     try {

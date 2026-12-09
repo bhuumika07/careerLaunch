@@ -2,26 +2,40 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { Mail, Lock, AlertCircle, ArrowRight, Eye, EyeOff, CheckCircle2 } from "lucide-react";
 import { PillButton } from "@/components/ui/pill-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-function LoginForm() {
-  const router = useRouter();
-  const searchParams = useSearchParams();
-  const redirectTarget = searchParams.get("redirect");
-  const verifySent = searchParams.get("verify") === "sent";
+function sanitizeRedirect(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return null;
+  return trimmed;
+}
 
-  const [email, setEmail] = React.useState("");
+function LoginForm() {
+  const searchParams = useSearchParams();
+  const redirectTarget = sanitizeRedirect(searchParams.get("redirect"));
+  const verifyStatus = searchParams.get("verify");
+  const verifySent = verifyStatus === "sent";
+  const verifyFailed = verifyStatus === "failed";
+  const resetSuccess = searchParams.get("reset") === "success";
+  const initialEmail = searchParams.get("email") || "";
+
+  const [email, setEmail] = React.useState(initialEmail);
   const [password, setPassword] = React.useState("");
   const [rememberMe, setRememberMe] = React.useState(true);
   const [showPassword, setShowPassword] = React.useState(false);
 
   const [loading, setLoading] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-  const [needsVerification, setNeedsVerification] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(
+    verifyFailed
+      ? "Your account was created, but we could not send the verification email automatically. Click Resend verification email below."
+      : null
+  );
+  const [needsVerification, setNeedsVerification] = React.useState(verifyFailed);
   const [resendingVerify, setResendingVerify] = React.useState(false);
   const [resendNotice, setResendNotice] = React.useState<string | null>(null);
   const [remainingAttempts, setRemainingAttempts] = React.useState<number | null>(null);
@@ -41,34 +55,46 @@ function LoginForm() {
     setError(null);
     setNeedsVerification(false);
     setResendNotice(null);
+    setRemainingAttempts(null);
+    setLockoutSeconds(null);
     setLoading(true);
 
     try {
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password, rememberMe }),
+        body: JSON.stringify({ email: email.trim(), password, rememberMe }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
 
-      if (!res.ok || !data.success) {
-        setError(data.error || "Failed to sign in.");
-        setNeedsVerification(data.code === "EMAIL_NOT_VERIFIED");
-        if (data.remainingAttempts !== undefined) {
+      if (!res.ok || !data?.success) {
+        setError(data?.error || `Failed to sign in (HTTP ${res.status}). Please try again.`);
+        setNeedsVerification(data?.code === "EMAIL_NOT_VERIFIED");
+        if (data?.remainingAttempts !== undefined) {
           setRemainingAttempts(data.remainingAttempts);
         }
-        if (data.retryAfter !== undefined) {
+        if (data?.retryAfter !== undefined) {
           setLockoutSeconds(data.retryAfter);
         }
         setLoading(false);
         return;
       }
 
-      // Successful login -> route to target or role dashboard
+      // Successful login -> full navigation ensures fresh session cookies and bypasses stale Router Cache
       const roleRoute = data.user.role === "admin" ? "/admin/dashboard" : "/student/dashboard";
-      const target = redirectTarget || data.redirectTo || roleRoute;
-      router.push(target);
+      let target: string;
+      if (!data.user.onboardingCompleted && data.user.role !== "admin") {
+        target = data.redirectTo || "/onboarding";
+      } else if (
+        redirectTarget &&
+        (!redirectTarget.startsWith("/admin") || data.user.role === "admin")
+      ) {
+        target = redirectTarget;
+      } else {
+        target = data.redirectTo || roleRoute;
+      }
+      window.location.assign(target);
     } catch {
       setError("Network error occurred. Please check your connection.");
       setLoading(false);
@@ -85,6 +111,13 @@ function LoginForm() {
           Access your personalized career telemetry and readiness workspace.
         </p>
       </div>
+
+      {resetSuccess && !error && (
+        <div className="p-3.5 rounded-xl border border-success/40 bg-success/10 text-foreground text-xs flex items-center gap-2.5">
+          <CheckCircle2 className="size-4 text-success shrink-0" />
+          <span>Your password has been updated! Sign in below with your new password.</span>
+        </div>
+      )}
 
       {verifySent && !error && (
         <div className="p-3.5 rounded-xl border border-success/40 bg-success/10 text-foreground text-xs flex items-center gap-2.5">
@@ -128,8 +161,8 @@ function LoginForm() {
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ email: email.trim(), resend: true }),
                     });
-                    const d = await r.json();
-                    setResendNotice(d?.message || "Verification email sent.");
+                    const d = await r.json().catch(() => null);
+                    setResendNotice(d?.message || d?.error || "Verification email sent.");
                   } catch {
                     setResendNotice("Could not resend verification email right now.");
                   } finally {
@@ -158,10 +191,16 @@ function LoginForm() {
             <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
             <Input
               id="login-email"
+              name="email"
               type="email"
+              autoComplete="email"
               required
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                setRemainingAttempts(null);
+                setLockoutSeconds(null);
+              }}
               placeholder="name@university.edu"
               className="pl-10 h-11 bg-white/[0.05] border-border bg-white/[0.05] text-foreground placeholder:text-muted-foreground/80 rounded-xl focus:border-ring"
             />
@@ -185,7 +224,9 @@ function LoginForm() {
             <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
             <Input
               id="login-password"
+              name="password"
               type={showPassword ? "text" : "password"}
+              autoComplete="current-password"
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}

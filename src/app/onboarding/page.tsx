@@ -2,7 +2,6 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import {
   Compass,
   ArrowRight,
@@ -90,7 +89,6 @@ const STEPS = [
 const WORK_MODES = ["REMOTE", "HYBRID", "ONSITE"] as const;
 
 export default function OnboardingPage() {
-  const router = useRouter();
   const [loading, setLoading] = React.useState(true);
   const [submitting, setSubmitting] = React.useState(false);
   const [parsingResume, setParsingResume] = React.useState(false);
@@ -105,7 +103,12 @@ export default function OnboardingPage() {
   } | null>(null);
 
   const [step, setStep] = React.useState<1 | 2 | 3 | 4>(1);
+  const [saveState, setSaveState] = React.useState<"idle" | "saving" | "saved" | "error">("idle");
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const saveQueueRef = React.useRef<Promise<void>>(Promise.resolve());
+  const pendingSavesRef = React.useRef(0);
+  const failedStepsRef = React.useRef<Set<1 | 2 | 3>>(new Set());
+  const savedSnapshotsRef = React.useRef<Record<number, string>>({});
 
   // Step 1: Personal & Academic Details (no hardcoded dummy defaults)
   const [phone, setPhone] = React.useState("");
@@ -169,14 +172,27 @@ export default function OnboardingPage() {
         ]);
 
         if (onbRes.status === 401) {
-          router.push("/login?redirect=/onboarding");
+          window.location.assign("/login?redirect=/onboarding");
           return;
         }
 
-        const data = await onbRes.json();
-        if (mounted && data.success && data.user) {
+        const data = await onbRes.json().catch(() => null);
+        if (mounted && data?.success && data.user) {
           setUser(data.user);
           const p = data.profile;
+          const loadedStep1 = {
+            phone: p?.phone || "",
+            location: p?.location || "",
+            bio: p?.bio || "",
+            githubUrl: p?.githubUrl || "",
+            linkedinUrl: p?.linkedinUrl || "",
+            portfolioUrl: p?.portfolioUrl || "",
+            college: p?.college || "",
+            degree: p?.degree || "",
+            branch: p?.branch || "",
+            graduationYear: p?.graduationYear ? Number(p.graduationYear) : null,
+            cgpa: p?.cgpa !== null && p?.cgpa !== undefined ? Number(p.cgpa) : null,
+          };
           if (p) {
             if (p.phone) setPhone(p.phone);
             if (p.location) setLocation(p.location);
@@ -191,20 +207,35 @@ export default function OnboardingPage() {
             if (p.cgpa !== null && p.cgpa !== undefined) setCgpa(String(p.cgpa));
           }
 
-          if (Array.isArray(data.skills) && data.skills.length > 0) {
-            setSkills(
-              data.skills.map((s: any) => ({
-                id: s.id || `sk_${Math.random().toString(36).slice(2)}`,
-                name: s.name,
-                category: s.category === "non-technical" ? "non-technical" : "technical",
-                level: s.proficiency || "intermediate",
-              }))
-            );
-          }
+          const mappedSkills: SkillDraft[] =
+            Array.isArray(data.skills) && data.skills.length > 0
+              ? data.skills.map((s: any) => ({
+                  id: s.id || `sk_${Math.random().toString(36).slice(2)}`,
+                  name: s.name,
+                  category: s.category === "non-technical" ? "non-technical" : "technical",
+                  level: s.proficiency || "intermediate",
+                }))
+              : [];
+          if (mappedSkills.length > 0) setSkills(mappedSkills);
 
-          if (Array.isArray(data.careerInterests) && data.careerInterests.length > 0) {
-            setTargetRoles(data.careerInterests.map((c: any) => c.targetRole).filter(Boolean));
-          }
+          const mappedRoles: string[] =
+            Array.isArray(data.careerInterests) && data.careerInterests.length > 0
+              ? data.careerInterests.map((c: any) => c.targetRole).filter(Boolean)
+              : [];
+          if (mappedRoles.length > 0) setTargetRoles(mappedRoles);
+
+          const mappedWorkModes =
+            data.preferences && Array.isArray(data.preferences.preferredWorkModes) && data.preferences.preferredWorkModes.length > 0
+              ? data.preferences.preferredWorkModes
+              : ["REMOTE", "HYBRID"];
+          const mappedLocations =
+            data.preferences && Array.isArray(data.preferences.preferredLocations)
+              ? data.preferences.preferredLocations
+              : [];
+          const mappedRelocation =
+            data.preferences && typeof data.preferences.openToRelocation === "boolean"
+              ? data.preferences.openToRelocation
+              : true;
 
           if (data.preferences) {
             if (Array.isArray(data.preferences.preferredWorkModes) && data.preferences.preferredWorkModes.length > 0) {
@@ -218,36 +249,66 @@ export default function OnboardingPage() {
             }
           }
 
-          if (Array.isArray(data.projects) && data.projects.length > 0) {
-            setProjects(
-              data.projects.map((pr: any) => ({
-                id: pr.id || `prj_${Math.random().toString(36).slice(2)}`,
-                title: pr.title,
-                description: pr.description || "",
-                technologies: pr.techStack || pr.technologies || [],
-                githubUrl: pr.repoUrl || pr.githubUrl || "",
-                deploymentUrl: pr.liveUrl || pr.deploymentUrl || "",
-              }))
-            );
-          }
+          const mappedProjects: ProjectDraft[] =
+            Array.isArray(data.projects) && data.projects.length > 0
+              ? data.projects.map((pr: any) => ({
+                  id: pr.id || `prj_${Math.random().toString(36).slice(2)}`,
+                  title: pr.title,
+                  description: pr.description || "",
+                  technologies: pr.techStack || pr.technologies || [],
+                  githubUrl: pr.repoUrl || pr.githubUrl || "",
+                  deploymentUrl: pr.liveUrl || pr.deploymentUrl || "",
+                }))
+              : [];
+          if (mappedProjects.length > 0) setProjects(mappedProjects);
 
-          if (Array.isArray(data.experience) && data.experience.length > 0) {
-            setExperience(
-              data.experience.map((ex: any) => ({
-                id: ex.id || `exp_${Math.random().toString(36).slice(2)}`,
-                role: ex.title || ex.roleTitle || ex.role,
-                company: ex.company || ex.organization,
-                location: ex.location || "",
-                startDate: ex.startDate ? String(ex.startDate).slice(0, 7) : "",
-                endDate: ex.endDate ? String(ex.endDate).slice(0, 7) : "",
-                current: Boolean(ex.isCurrent ?? ex.current),
-                description: ex.description || "",
-              }))
-            );
-          }
+          const mappedExperience: ExperienceDraft[] =
+            Array.isArray(data.experience) && data.experience.length > 0
+              ? data.experience.map((ex: any) => ({
+                  id: ex.id || `exp_${Math.random().toString(36).slice(2)}`,
+                  role: ex.title || ex.roleTitle || ex.role,
+                  company: ex.company || ex.organization,
+                  location: ex.location || "",
+                  startDate: ex.startDate ? String(ex.startDate).slice(0, 7) : "",
+                  endDate: ex.endDate ? String(ex.endDate).slice(0, 7) : "",
+                  current: Boolean(ex.isCurrent ?? ex.current),
+                  description: ex.description || "",
+                }))
+              : [];
+          if (mappedExperience.length > 0) setExperience(mappedExperience);
 
           if (Array.isArray(data.certifications)) setCertifications(data.certifications);
           if (Array.isArray(data.achievements)) setAchievements(data.achievements);
+
+          // Record initial DB snapshots so unchanged steps skip redundant network calls
+          savedSnapshotsRef.current = {
+            1: JSON.stringify(loadedStep1),
+            2: JSON.stringify({
+              skills: mappedSkills.map((s) => ({ name: s.name, category: s.category, level: s.level })),
+              targetRoles: mappedRoles,
+              preferredWorkModes: mappedWorkModes,
+              preferredLocations: mappedLocations,
+              openToRelocation: mappedRelocation,
+            }),
+            3: JSON.stringify({
+              projects: mappedProjects.map(({ title, description, technologies, githubUrl, deploymentUrl }) => ({
+                title,
+                description,
+                technologies,
+                githubUrl,
+                deploymentUrl,
+              })),
+              experience: mappedExperience.map(({ role, company, location, startDate, endDate, current, description }) => ({
+                role,
+                company,
+                location,
+                startDate,
+                endDate,
+                current,
+                description,
+              })),
+            }),
+          };
         }
 
         if (rolesRes && rolesRes.ok) {
@@ -266,7 +327,7 @@ export default function OnboardingPage() {
     return () => {
       mounted = false;
     };
-  }, [router]);
+  }, []);
 
   // Optional Resume Upload -> Auto-Fill all 4 steps
   const handleResumeAutoFill = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -378,11 +439,7 @@ export default function OnboardingPage() {
     }
   };
 
-  const persistProgress = async (
-    currentStep: 1 | 2 | 3 | 4,
-    nextStep: number,
-    completeOnboarding: boolean
-  ) => {
+  const buildStepData = (targetStep: 1 | 2 | 3 | 4) => {
     const preferredLocations = preferredLocationsText
       .split(",")
       .map((s) => s.trim())
@@ -418,27 +475,69 @@ export default function OnboardingPage() {
         achievements,
       },
     };
+    return stepDataByStep[targetStep];
+  };
 
-    const payload = {
-      step: nextStep,
-      completeOnboarding,
-      data: stepDataByStep[currentStep],
-    };
+  const buildSnapshotKey = (targetStep: 1 | 2 | 3): string => {
+    if (targetStep === 1) {
+      return JSON.stringify(buildStepData(1));
+    }
+    if (targetStep === 2) {
+      const preferredLocations = preferredLocationsText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return JSON.stringify({
+        skills: skills.map((s) => ({ name: s.name, category: s.category, level: s.level })),
+        targetRoles,
+        preferredWorkModes,
+        preferredLocations,
+        openToRelocation,
+      });
+    }
+    return JSON.stringify({
+      projects: projects.map(({ title, description, technologies, githubUrl, deploymentUrl }) => ({
+        title,
+        description,
+        technologies,
+        githubUrl,
+        deploymentUrl,
+      })),
+      experience: experience.map(({ role, company, location, startDate, endDate, current, description }) => ({
+        role,
+        company,
+        location,
+        startDate,
+        endDate,
+        current,
+        description,
+      })),
+    });
+  };
 
+  const postOnboardingPayload = async (
+    nextStep: number,
+    completeOnboarding: boolean,
+    dataPayload: Record<string, unknown>
+  ) => {
     const res = await fetch("/api/onboarding", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        step: nextStep,
+        completeOnboarding,
+        data: dataPayload,
+      }),
     });
 
-    const json = await res.json();
-    if (!res.ok || !json.success) {
-      throw new Error(json.error || "Failed to save onboarding details.");
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || `Failed to save onboarding details (HTTP ${res.status}).`);
     }
     return json;
   };
 
-  const handleNextStep = async () => {
+  const handleNextStep = () => {
     setError(null);
     if (step === 1) {
       if (!college.trim() || !degree.trim() || !graduationYear.trim()) {
@@ -447,24 +546,65 @@ export default function OnboardingPage() {
       }
     }
 
-    setSubmitting(true);
-    try {
-      const next = (step + 1) as 2 | 3 | 4;
-      await persistProgress(step, next, false);
-      setStep(next);
-    } catch (err: any) {
-      setError(err?.message || "Could not save step.");
-    } finally {
-      setSubmitting(false);
+    const currentStep = step as 1 | 2 | 3;
+    const next = (step + 1) as 2 | 3 | 4;
+    const stepSnapshot = buildSnapshotKey(currentStep);
+    const hasUnsavedChanges = savedSnapshotsRef.current[currentStep] !== stepSnapshot;
+
+    // Instant UI advance (0ms wait!) while persisting cleanly in an ordered background queue
+    setStep(next);
+    if (typeof window !== "undefined") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
     }
+
+    if (!hasUnsavedChanges && !failedStepsRef.current.has(currentStep)) {
+      return;
+    }
+
+    const payloadSnapshot = buildStepData(currentStep);
+    pendingSavesRef.current += 1;
+    setSaveState("saving");
+
+    saveQueueRef.current = saveQueueRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          await postOnboardingPayload(next, false, payloadSnapshot);
+          savedSnapshotsRef.current[currentStep] = stepSnapshot;
+          failedStepsRef.current.delete(currentStep);
+        } catch (err) {
+          console.warn(`[onboarding] Background save for step ${currentStep} queued for final sync:`, err);
+          failedStepsRef.current.add(currentStep);
+          setSaveState("error");
+        } finally {
+          pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+          if (pendingSavesRef.current === 0 && failedStepsRef.current.size === 0) {
+            setSaveState("saved");
+          }
+        }
+      });
   };
 
   const handleComplete = async () => {
     setError(null);
     setSubmitting(true);
     try {
-      const res = await persistProgress(4, 4, true);
-      router.push(res.redirectTo || "/student/recommended");
+      // Wait for any in-flight background step saves to finish in order
+      await saveQueueRef.current;
+
+      // Safety net: merge any step that failed background save (or wasn't saved yet) into final completion batch
+      const finalData: Record<string, unknown> = { ...buildStepData(4) };
+      for (const s of [1, 2, 3] as const) {
+        const snap = buildSnapshotKey(s);
+        if (failedStepsRef.current.has(s) || savedSnapshotsRef.current[s] !== snap) {
+          Object.assign(finalData, buildStepData(s));
+        }
+      }
+
+      const res = await postOnboardingPayload(4, true, finalData);
+      failedStepsRef.current.clear();
+      setSaveState("saved");
+      window.location.assign(res.redirectTo || "/student/recommended");
     } catch (err: any) {
       setError(err?.message || "Failed to complete setup.");
       setSubmitting(false);
@@ -601,8 +741,27 @@ export default function OnboardingPage() {
             </span>
           </Link>
 
-          <div className="text-xs font-medium text-muted-foreground">
-            Step <span className="font-bold text-foreground">{step}</span> of 4
+          <div className="flex items-center gap-3 text-xs font-medium text-muted-foreground">
+            {saveState === "saving" && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-[#4E8C2B] font-semibold">
+                <Loader2 className="size-3 animate-spin" />
+                Saving...
+              </span>
+            )}
+            {saveState === "saved" && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-[#4E8C2B] font-semibold">
+                <CheckCircle2 className="size-3" />
+                Saved
+              </span>
+            )}
+            {saveState === "error" && (
+              <span className="text-[11px] text-amber-600 font-semibold">
+                Will retry on finish
+              </span>
+            )}
+            <span>
+              Step <span className="font-bold text-foreground">{step}</span> of 4
+            </span>
           </div>
         </div>
       </header>
@@ -619,7 +778,10 @@ export default function OnboardingPage() {
                 key={s.id}
                 type="button"
                 onClick={() => {
-                  if (done) setStep(s.id as 1 | 2 | 3 | 4);
+                  if (done) {
+                    setError(null);
+                    setStep(s.id as 1 | 2 | 3 | 4);
+                  }
                 }}
                 className={cn(
                   "flex items-center gap-2 px-3 py-2.5 rounded-xl border text-left transition-all text-xs",
@@ -1268,7 +1430,10 @@ export default function OnboardingPage() {
                 variant="secondary"
                 size="md"
                 disabled={submitting}
-                onClick={() => setStep((s) => (s - 1) as 1 | 2 | 3 | 4)}
+                onClick={() => {
+                  setError(null);
+                  setStep((s) => (s - 1) as 1 | 2 | 3 | 4);
+                }}
                 className="cursor-pointer"
               >
                 <ArrowLeft className="size-4 mr-1.5" />
@@ -1287,7 +1452,7 @@ export default function OnboardingPage() {
                 onClick={handleNextStep}
                 className="cursor-pointer"
               >
-                {submitting ? "Saving..." : "Save & Continue"}
+                Save &amp; Continue
                 <ArrowRight className="size-4 ml-1.5" />
               </PillButton>
             ) : (

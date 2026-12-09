@@ -1,7 +1,7 @@
 // src/lib/services/ai/groqFitAnalyzer.ts
-import Groq from "groq-sdk";
 import { z } from "zod";
 import type { OpportunityMatchResult } from "../matching/matchingService";
+import { callSharedGroqJson } from "./groqClient";
 
 const GroqFitResponseSchema = z.object({
   overallScore: z.number().min(0).max(100),
@@ -42,6 +42,8 @@ export interface GroqFitOpportunityContext {
   location?: string | null;
   workMode?: string | null;
   skills?: string[];
+  requiredSkills?: string[];
+  preferredSkills?: string[];
 }
 
 interface CacheEntry {
@@ -51,18 +53,6 @@ interface CacheEntry {
 
 const FIT_CACHE = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
-let cachedWorkingModel: string | null = null;
-
-function getCandidateGroqModels(): string[] {
-  const candidates = [
-    cachedWorkingModel,
-    process.env.GROQ_MODEL,
-    "openai/gpt-oss-20b",
-    "openai/gpt-oss-120b",
-    "qwen/qwen3.8-27b",
-  ].filter((m): m is string => Boolean(m && m.trim()));
-  return Array.from(new Set(candidates));
-}
 
 /**
  * Enhances an eligible OpportunityMatchResult using Groq LLM semantic evaluation
@@ -91,9 +81,6 @@ export async function enhanceMatchWithGroq(
   }
 
   try {
-    const groq = new Groq({ apiKey });
-    const model = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
-
     const cleanDesc = (opp.description || "")
       .replace(/<[^>]+>/g, " ")
       .replace(/\s+/g, " ")
@@ -135,37 +122,10 @@ JOB POSTING:
 - Tagged Skills: ${(opp.skills || []).join(", ")}
 - Description: ${cleanDesc || "No detailed description provided."}`;
 
-    let completion: any = null;
-    let lastErr: unknown = null;
-
-    for (const candidateModel of getCandidateGroqModels()) {
-      try {
-        completion = await groq.chat.completions.create({
-          model: candidateModel,
-          temperature: 0.15,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-        });
-        cachedWorkingModel = candidateModel;
-        break;
-      } catch (err: any) {
-        lastErr = err;
-        const msg = err?.message || "";
-        if (err?.status === 404 || msg.includes("model_not_found") || msg.includes("does not exist")) {
-          continue;
-        }
-        throw err;
-      }
-    }
-
-    if (!completion) {
-      throw lastErr || new Error("No available Groq model succeeded");
-    }
-
-    const content = completion.choices[0]?.message?.content;
+    const content = await callSharedGroqJson(systemPrompt, userPrompt, {
+      temperature: 0.15,
+      maxTokens: 900,
+    });
     if (!content) return baseResult;
 
     const parsed = GroqFitResponseSchema.parse(JSON.parse(content));
@@ -332,7 +292,6 @@ export async function analyzeSkillGapWithGroq(
   }
 
   try {
-    const groq = new Groq({ apiKey });
     const cleanDesc = (opp.description || "")
       .replace(/<[^>]+>/g, " ")
       .replace(/\s+/g, " ")
@@ -381,37 +340,10 @@ JOB POSTING:
 - Tagged Skills: ${(opp.skills || []).join(", ")}
 - Description: ${cleanDesc || "No detailed description provided."}`;
 
-    let completion: any = null;
-    let lastErr: unknown = null;
-
-    for (const candidateModel of getCandidateGroqModels()) {
-      try {
-        completion = await groq.chat.completions.create({
-          model: candidateModel,
-          temperature: 0.2,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-        });
-        cachedWorkingModel = candidateModel;
-        break;
-      } catch (err: any) {
-        lastErr = err;
-        const msg = err?.message || "";
-        if (err?.status === 404 || msg.includes("model_not_found") || msg.includes("does not exist")) {
-          continue;
-        }
-        throw err;
-      }
-    }
-
-    if (!completion) {
-      throw lastErr || new Error("No available Groq model succeeded");
-    }
-
-    const content = completion.choices[0]?.message?.content;
+    const content = await callSharedGroqJson(systemPrompt, userPrompt, {
+      temperature: 0.2,
+      maxTokens: 1400,
+    });
     if (!content) return buildDeterministicSkillGap(baseResult, opp);
 
     const parsed = GroqSkillGapSchema.parse(JSON.parse(content));
